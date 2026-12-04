@@ -46,11 +46,14 @@ class BleDutyCycle {
   // After the phone has authenticated, the window closes once the link has been
   // idle this long -- the phone has said what it came to say.
   static constexpr uint32_t SETTLE_MS = 2000UL;
-  // How long a connected phone may say nothing before its session is treated as
-  // finished. Generous on purpose: this is the window a user has to open the
-  // app, pick a book or a firmware image and start it, and the cost of being
-  // wrong is the reader going dark under their hands.
-  static constexpr uint32_t SESSION_IDLE_MS = 30UL * 1000UL;
+  // How long a connected, authenticated phone may say nothing before its
+  // reading-window session is treated as finished.
+  static constexpr uint32_t SESSION_IDLE_MS = 20UL * 1000UL;
+  // On the way into deep sleep, exit the sync window once an authenticated
+  // phone has finished its sync and gone quiet for this long.
+  static constexpr uint32_t SLEEP_SESSION_IDLE_MS = 4UL * 1000UL;
+  // Upper bound for a sleep sync window when a transfer or handshake is active.
+  static constexpr uint32_t SLEEP_BUSY_MAX_MS = 90UL * 1000UL;
 
   // Called once per main loop pass. Parks and unparks the radio as the policy
   // requires; does nothing at all when the link is not running.

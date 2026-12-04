@@ -103,9 +103,20 @@ void FirmwareWatcher::tick() {
     return;
   }
 
-  if (millis() < STARTUP_GRACE_MS) return;
-  if (lastPollMs_ != 0 && millis() - lastPollMs_ < POLL_INTERVAL_MS) return;
+  const uint32_t generation = firmware_staging::stageGeneration();
+  const bool stageChanged = initialPollDone_ && generation != lastCheckedGeneration_;
+#if !FREEINK_CAP_NETWORK
+  // On non-network boards, once the post-boot check runs, only a BLE firmware
+  // upload (which bumps stageGeneration()) can change /firmware without a reboot.
+  if (initialPollDone_ && !stageChanged) return;
+#endif
+  if (!stageChanged) {
+    if (millis() < STARTUP_GRACE_MS) return;
+    if (lastPollMs_ != 0 && millis() - lastPollMs_ < POLL_INTERVAL_MS) return;
+  }
   lastPollMs_ = millis();
+  initialPollDone_ = true;
+  lastCheckedGeneration_ = generation;
 
   if (!firmware_staging::imageStaged()) {
     if (phase_ != Phase::IDLE || verified_ || installAtSleep_) resetStage();

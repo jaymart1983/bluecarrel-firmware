@@ -13,18 +13,15 @@ namespace {
 // that cannot light sleep should cost one log line, not a failed syscall per
 // loop pass for the rest of the session.
 constexpr uint8_t MAX_FAILURES = 3;
-
-// A doze that returns almost immediately is reported as no doze at all, so the
-// caller falls back to its ordinary wait. Without this, a wake source that is
-// already asserted for a reason we did not predict turns the idle branch into a
-// hot loop at full speed -- worse than the delay it replaced. A real key or
-// touch wake also lands here, and paying the ordinary 50 ms wait for it is the
-// latency the firmware already had.
 constexpr int64_t MIN_USEFUL_US = 2000;
+constexpr uint32_t SLICE_TOUCH_FALLBACK_MS = 250;
+constexpr uint32_t SLICE_LONG_MS = 2000;
 
 bool armed = false;
 bool givenUp = false;
 uint8_t failures = 0;
+uint8_t shortGpioWakes = 0;
+bool touchIrqConfirmed = false;
 uint64_t dozedUs = 0;
 uint32_t dozeCount = 0;
 
@@ -86,6 +83,11 @@ void begin() {
   LOG_INF("DOZE", "armed: power/up/down + touch IRQ GPIO%d idle=%d", static_cast<int>(touchIrq), touchIdleLevel);
 }
 
+uint32_t recommendedSliceMs(const bool touchEnabled) {
+  if (!touchEnabled || touchIrqConfirmed) return SLICE_LONG_MS;
+  return SLICE_TOUCH_FALLBACK_MS;
+}
+
 bool doze(const uint32_t ms, const Preconditions& pre) {
   if (!armed || givenUp || ms == 0) return false;
   if (!pre.radioParked || pre.usbPresent || !pre.inputIdle || !pre.renderIdle) return false;
@@ -96,6 +98,7 @@ bool doze(const uint32_t ms, const Preconditions& pre) {
   if (esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(ms) * 1000ULL) != ESP_OK) return false;
   const int64_t startUs = esp_timer_get_time();
   const esp_err_t slept = esp_light_sleep_start();
+  // Disarm immediately so an unexpected path to deep sleep cannot inherit it.
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   if (slept != ESP_OK) {
     if (++failures >= MAX_FAILURES) {
@@ -105,11 +108,23 @@ bool doze(const uint32_t ms, const Preconditions& pre) {
     return false;
   }
   failures = 0;
-  // Disarmed immediately, not just before deep sleep: a source left armed here
-  // is one an unexpected path to deep sleep would inherit.
-  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   const int64_t sleptUs = esp_timer_get_time() - startUs;
-  if (sleptUs < MIN_USEFUL_US) return false;
+  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+    if (!touchIrqConfirmed && touchIrq != GPIO_NUM_NC && gpio_get_level(touchIrq) != touchIdleLevel) {
+      touchIrqConfirmed = true;
+      LOG_INF("DOZE", "touch IRQ wake confirmed on GPIO%d; extending doze slice to %lums", static_cast<int>(touchIrq),
+              static_cast<unsigned long>(SLICE_LONG_MS));
+    }
+    if (sleptUs < MIN_USEFUL_US) {
+      // One immediate return avoids a 50 ms wait after a real press; consecutive
+      // sub-2 ms wakes still fall back so a stuck pin cannot spin the CPU.
+      return ++shortGpioWakes == 1;
+    }
+  } else if (sleptUs < MIN_USEFUL_US) {
+    return false;
+  }
+  shortGpioWakes = 0;
   dozedUs += static_cast<uint64_t>(sleptUs);
   dozeCount++;
   return true;

@@ -514,7 +514,7 @@ void EpubReaderActivity::loop() {
     if (target < 0) {
       prebuildSection.reset();
       prebuildSpine = -1;
-    } else {
+    } else if (prebuildSection || prebuildSpine != target) {
       RenderLock lock;
       if (prebuildSection && prebuildSpine != target) {
         prebuildSection.reset();  // destructor persists what it reached

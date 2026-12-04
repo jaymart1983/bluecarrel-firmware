@@ -51,8 +51,8 @@
 #include "network/FirmwareStaging.h"
 #include "network/FirmwareWatcher.h"
 #include "platform/UsbSerialJtagHandoff.h"
-#if FREEINK_CAP_BLE_TRANSFER
 #include "CpuDoze.h"
+#if FREEINK_CAP_BLE_TRANSFER
 #include "network/BleDutyCycle.h"
 #include "network/BleLink.h"
 #endif
@@ -1420,12 +1420,31 @@ void loop() {
       doze.inputIdle = !gpio.isPressed(HalGPIO::BTN_UP) && !gpio.isPressed(HalGPIO::BTN_DOWN) &&
                        !gpio.isPressed(HalGPIO::BTN_POWER) && !gpio.isTouchHeldAt(heldX, heldY);
       doze.renderIdle = !RenderLock::peek();
+      uint32_t dozeMs = cpu_doze::recommendedSliceMs(MappedInputManager::isTouchInputEnabled());
 #if FREEINK_CAP_BLE_TRANSFER
-      doze.radioParked = BLE_LINK.radioParked();
-      if (!cpu_doze::doze(50, doze)) BLE_LINK.waitForWork(50);
+      doze.radioParked = BLE_LINK.isRadioQuietForDoze();
+      const uint32_t untilWindow = bleDutyCycle.msUntilWindow();
+      if (untilWindow > 0 && untilWindow < dozeMs) dozeMs = untilWindow;
 #else
       doze.radioParked = true;  // no radio to keep awake on this board
-      if (!cpu_doze::doze(50, doze)) delay(50);
+#endif
+      if (sleepTimeoutMs > 0) {
+        const unsigned long elapsedIdle = millis() - idleSinceMs;
+        const uint32_t untilSleep =
+            elapsedIdle >= sleepTimeoutMs ? 0 : static_cast<uint32_t>(sleepTimeoutMs - elapsedIdle);
+        if (untilSleep < dozeMs) dozeMs = untilSleep;
+      }
+      const uint32_t untilLog = power_log::msUntilNextWork();
+      if (untilLog < dozeMs) dozeMs = untilLog;
+
+#if FREEINK_CAP_BLE_TRANSFER
+      if (dozeMs < 50 || !cpu_doze::doze(dozeMs, doze)) {
+        BLE_LINK.waitForWork(dozeMs < 50 ? (dozeMs > 0 ? dozeMs : 10) : 50);
+      }
+#else
+      if (dozeMs < 50 || !cpu_doze::doze(dozeMs, doze)) {
+        delay(dozeMs < 50 ? (dozeMs > 0 ? dozeMs : 10) : 50);
+      }
 #endif
     } else {
       // Short delay to prevent tight loop while still being responsive

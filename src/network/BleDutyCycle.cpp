@@ -28,6 +28,7 @@ void BleDutyCycle::openWindow(const char* why, const uint32_t windowMs) {
   authSeenInWindow_ = false;
   windowWhy_ = why;
   windowMs_ = windowMs;
+  BLE_LINK.setFastAdvertising(true);
   BLE_LINK.unparkRadio();
   LOG_INF("BLEDUTY", "sync window open (%s)", why);
 }
@@ -78,6 +79,7 @@ void BleDutyCycle::update(const Context& ctx) {
     // The link being up outside a book is the wake sync, so opening a book from
     // here parks straight away rather than contacting a phone it just left.
     syncedSinceWake_ = true;
+    BLE_LINK.setFastAdvertising(BLE_LINK.pairingWindowOpen());
     BLE_LINK.unparkRadio();
     return;
   }
@@ -108,36 +110,33 @@ void BleDutyCycle::update(const Context& ctx) {
   if (BLE_LINK.isBusy()) {
     authSeenInWindow_ = true;
     idleSinceMs_ = 0;
-    // The window lasts as long as the work does. Holding the original deadline
-    // would park the radio out from under a phone that is still sending, once a
-    // sync of several files ran past the budget.
     windowStartedMs_ = nonZero(now);
     BLE_LINK.unparkRadio();
     return;
   }
 
   if (windowStartedMs_ != 0) {
-    // A phone that has turned up OWNS the window. The budget below is for
-    // waiting for one, not for hanging up on one that arrived: a connect takes
-    // 3-20 s, and reading status and `about` is not "busy", so a budget that
-    // counted against a live session cut the phone off seconds after it got in
-    // and sent it away for a whole interval. That is what made sending a book or
-    // a firmware image unreliable.
+    // A phone that has turned up OWNS the window.
     //
-    // A session is over when the phone stops sending, not when a transfer
-    // closes -- between two operations no transfer is open.
+    // Split handshaking (connected but not yet authenticated) from an
+    // authenticated session: bond encryption, MTU exchange, service discovery
+    // and CCCD writes send no control writes and routinely take 2-5 s, so the
+    // link must stay up while hello is still on the way (bounded by BleLink's
+    // own HELLO_TIMEOUT_MS / SECURE_LINK_TIMEOUT_MS). Once authenticated, hold
+    // the session until the phone has been quiet for SESSION_IDLE_MS.
     if (BLE_LINK.isPeerConnected()) {
+      if (!BLE_LINK.isAuthenticated()) {
+        idleSinceMs_ = 0;
+        BLE_LINK.unparkRadio();
+        return;
+      }
       authSeenInWindow_ = true;
       if (BLE_LINK.msSinceInbound() < SESSION_IDLE_MS) {
         idleSinceMs_ = 0;
         BLE_LINK.unparkRadio();
         return;
       }
-      // Connected but saying nothing for a while: let the rules below close it.
       if (idleSinceMs_ == 0) idleSinceMs_ = now;
-    } else if (BLE_LINK.isAuthenticated()) {
-      authSeenInWindow_ = true;
-      idleSinceMs_ = 0;
     } else if (authSeenInWindow_ && idleSinceMs_ == 0) {
       idleSinceMs_ = now;
     }
@@ -164,20 +163,34 @@ bool BleDutyCycle::runWindowBlocking(const char* why) {
   if (!BLE_LINK.isRunning() || !BLE_LINK.hasTrustedHost()) return false;
   openWindow(why, WINDOW_MS);
   const uint32_t startMs = millis();
+  uint32_t budgetMs = WINDOW_MS;
   uint32_t idleSinceMs = 0;
   bool authSeen = false;
-  while (millis() - startMs < WINDOW_MS) {
+  while (millis() - startMs < budgetMs) {
     // The link is pumped from the main loop normally; nothing else is running
     // here, so this loop has to pump it itself.
     BLE_LINK.tick();
-    if (BLE_LINK.isAuthenticated() || BLE_LINK.isBusy()) {
+    const uint32_t elapsed = millis() - startMs;
+    if (BLE_LINK.isBusy()) {
       authSeen = true;
       idleSinceMs = 0;
-    } else if (authSeen && idleSinceMs == 0) {
-      idleSinceMs = millis();
+      if (budgetMs < SLEEP_BUSY_MAX_MS) {
+        budgetMs = elapsed + WINDOW_MS < SLEEP_BUSY_MAX_MS ? elapsed + WINDOW_MS : SLEEP_BUSY_MAX_MS;
+      }
+    } else if (BLE_LINK.isPeerConnected()) {
+      if (BLE_LINK.isAuthenticated()) {
+        authSeen = true;
+        if (BLE_LINK.msSinceInbound() >= SLEEP_SESSION_IDLE_MS) break;
+        idleSinceMs = 0;
+      } else if (budgetMs < WINDOW_MS + 15000UL) {
+        // Phone arrived near the end of the search window: let encryption + hello finish.
+        budgetMs = WINDOW_MS + 15000UL;
+      }
+    } else if (authSeen) {
+      if (idleSinceMs == 0) idleSinceMs = millis();
+      if (millis() - idleSinceMs >= SETTLE_MS) break;
     }
-    if (authSeen && idleSinceMs != 0 && millis() - idleSinceMs >= SETTLE_MS) break;
-    // delay() yields to the idle task, so the watchdog is fed for the whole wait.
+    // waitForWork() yields to the idle task, so the watchdog is fed for the whole wait.
     BLE_LINK.waitForWork(20);
   }
   lastSyncMs_ = millis();

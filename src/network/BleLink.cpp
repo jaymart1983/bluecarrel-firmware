@@ -300,16 +300,17 @@ constexpr size_t BLE_ATT_NOTIFY_OVERHEAD = 3;
 // back and logged. 185 is the floor because it is what iOS settles on; below
 // that there is nothing to gain over the default.
 constexpr uint16_t BLE_ATT_MTU_PREFERENCES[] = {517, 256, 185};
-// The advertising interval, in NimBLE's 0.625 ms units. The radio is now up for
-// as long as the device is awake rather than for as long as one screen is open,
-// so the interval is what decides what that costs. A reader is not a mouse: the
-// phone syncs a shelf every few days, and nobody is waiting on a 30 ms
-// reconnect. At ~1 s between events the radio is on for roughly 2 ms in every
-// 1000 -- a 0.2% duty cycle -- and a scanning phone still finds the reader
-// inside its first second or two of looking. Dropping to 30 ms would buy latency
-// nothing here wants and cost ~30x the advertising energy.
-constexpr uint16_t BLE_ADV_INTERVAL_MIN_UNITS = 1600;  // 1000 ms
-constexpr uint16_t BLE_ADV_INTERVAL_MAX_UNITS = 2056;  // 1285 ms
+// Advertising intervals in NimBLE's 0.625 ms units.
+// Fast (100-150 ms) during short duty-cycle sync windows and pairing so
+// Android's 512 ms low-power scan catches 3-5 beacons on its very first window
+// (closing the window and returning to CPU light sleep much sooner).
+// Idle (250-350 ms) while awake outside a book (Home / Library / Settings):
+// < 0.8% radio duty cycle with controller modem sleep while keeping manual
+// connects sub-second.
+constexpr uint16_t BLE_ADV_FAST_MIN_UNITS = 160;   // 100 ms
+constexpr uint16_t BLE_ADV_FAST_MAX_UNITS = 240;   // 150 ms
+constexpr uint16_t BLE_ADV_IDLE_MIN_UNITS = 400;   // 250 ms
+constexpr uint16_t BLE_ADV_IDLE_MAX_UNITS = 560;   // 350 ms
 // How long teardown will wait for the NimBLE host task, in 5 ms steps. Half a
 // second is far longer than a clean stop needs and still bounded.
 constexpr int BLE_TEARDOWN_WAIT_STEPS = 100;
@@ -831,34 +832,9 @@ class ServerCallbacks final : public NimBLEServerCallbacks {
     }
     LOG_INF("BLE", "connected (handle=%u encrypted=%d bonded=%d)", static_cast<unsigned>(handle),
             connInfo.isEncrypted(), connInfo.isBonded());
-    // 7.5 ms interval, no slave latency, 4 s supervision timeout, so discovery,
-    // security and the first sync run fast. BleLink::updateLinkInterval() relaxes it
-    // once no transfer runs and asks again for 7.5 ms when one starts.
-    //
-    // The timeout was 1.2 s (120 units). That is legal but tight: it is the
-    // window in which the link layer's own heartbeat -- a packet every
-    // connection interval, empty if there is nothing to say -- must succeed at
-    // least once, and phones deprioritise BLE scheduling routinely for Wi-Fi
-    // coexistence and doze. A gap that costs nothing at 4 s dropped the link at
-    // 1.2 s, and a dropped link is what the app then has to notice, reconnect
-    // and re-authenticate through.
-    //
-    // Latency 0 while fast: the peripheral answers every event, which is what
-    // keeps discovery, pairing and a transfer fast. The idle request that
-    // follows (updateLinkInterval) adds peripheral latency.
-    link_.requestLinkInterval(handle, BleLink::LINK_FAST_ITVL_UNITS, BleLink::LINK_FAST_ITVL_UNITS, 0,
-                              BleLink::LINK_TIMEOUT_UNITS, "connect");
-    server->setDataLen(handle, 251);
-    // BLE 5.0 2M PHY: double the symbol rate, which is the only throughput lever
-    // left on this link. The interval is already at the 7.5 ms spec minimum and
-    // the PDU is already the 251-byte maximum, so everything else is spent.
-    //
-    // Both masks are offered rather than 2M alone: a peer that cannot do 2M then
-    // negotiates 1M instead of failing the procedure. Nothing depends on the
-    // outcome -- it is a speed optimisation, and a phone that stays on 1M simply
-    // transfers at the 1M rate. onPhyUpdate logs what was actually agreed.
-    server->updatePhy(handle, BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK,
-                      BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK, 0);
+    // Link-layer parameter requests (interval, 251-byte DLE, 2M PHY) wait until
+    // encryption completes in onAuthenticationComplete() / updateLinkInterval()
+    // so they do not collide with the phone's immediate LL_ENC_REQ and MTU exchange.
     // Still the 23-byte default at this point on most stacks; onMTUChange
     // corrects it a moment later. Recorded either way so a peer that never
     // exchanges is sized for honestly rather than optimistically.
@@ -934,6 +910,12 @@ class ServerCallbacks final : public NimBLEServerCallbacks {
     LOG_INF("BLE", "link accepted (encrypted=%d authenticated=%d bonded=%d new=%d window=%d)",
             connInfo.isEncrypted(), connInfo.isAuthenticated(), connInfo.isBonded(), newBond, windowOpen);
     link_.markConnectionSecure();
+    if (NimBLEServer* server = NimBLEDevice::getServer()) {
+      server->setDataLen(handle, 251);
+      // Offer both 1M and 2M so peers without 2M negotiate 1M cleanly.
+      server->updatePhy(handle, BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK,
+                        BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK, 0);
+    }
     std::string peerIdAddress;
     if (newBond) {
       const NimBLEAddress id = connInfo.getIdAddress();
@@ -1073,6 +1055,7 @@ struct BleLinkRuntime {
   DataCallbacks dataCallbacks;
   // What setAdvertisedName() last put on the air.
   std::string advertisedName;
+  bool fastAdvertising = false;
 
   // --- L2CAP connection-oriented channel ------------------------------------
   //
@@ -1191,9 +1174,10 @@ struct BleLinkRuntime {
 
     NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
     advertising->addServiceUUID(BLE_SERVICE_UUID);
-    setAdvertisedName(name);
-    advertising->setMinInterval(BLE_ADV_INTERVAL_MIN_UNITS);
-    advertising->setMaxInterval(BLE_ADV_INTERVAL_MAX_UNITS);
+    setAdvertisedName(name, false);
+    fastAdvertising = false;
+    advertising->setMinInterval(BLE_ADV_IDLE_MIN_UNITS);
+    advertising->setMaxInterval(BLE_ADV_IDLE_MAX_UNITS);
     advertising->start();
     return true;
   }
@@ -1287,6 +1271,23 @@ struct BleLinkRuntime {
     if (advertising) advertising->start();
   }
 
+  bool isAdvertising() const {
+    NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+    return advertising != nullptr && advertising->isAdvertising();
+  }
+
+  void setAdvertisingInterval(const bool fast, const bool allowRestart) {
+    if (fast == fastAdvertising) return;
+    fastAdvertising = fast;
+    NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
+    if (!advertising) return;
+    const bool restart = allowRestart && !hasPeer() && advertising->isAdvertising();
+    if (restart) advertising->stop();
+    advertising->setMinInterval(fast ? BLE_ADV_FAST_MIN_UNITS : BLE_ADV_IDLE_MIN_UNITS);
+    advertising->setMaxInterval(fast ? BLE_ADV_FAST_MAX_UNITS : BLE_ADV_IDLE_MAX_UNITS);
+    if (restart) advertising->start();
+  }
+
   // The name rides in the scan response, not the advertisement. The advertisement
   // already carries the flags (3 bytes, set by NimBLEAdvertising's constructor)
   // and the 128-bit service UUID (2 + 16): 21 of its 31 bytes. A name field costs
@@ -1297,7 +1298,7 @@ struct BleLinkRuntime {
   // setScanResponseData() hands the data to the controller and keeps a copy, and
   // enableScanResponse() marks the advertising data unsent, so the next start()
   // sends both. The data is changed only while not advertising.
-  void setAdvertisedName(const std::string& name) {
+  void setAdvertisedName(const std::string& name, const bool allowRestart = true) {
     if (!NimBLEDevice::setDeviceName(name)) LOG_ERR("BLE", "GAP device name '%s' refused", name.c_str());
     NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
     if (!advertising) return;
@@ -1306,8 +1307,8 @@ struct BleLinkRuntime {
       LOG_ERR("BLE", "name '%s' does not fit the scan response", name.c_str());
       return;
     }
-    // Restart only with nobody connected; a peer's link is left alone.
-    const bool restart = !hasPeer() && advertising->isAdvertising();
+    // Restart only with nobody connected and only when not parked.
+    const bool restart = allowRestart && !hasPeer() && advertising->isAdvertising();
     if (restart) advertising->stop();
     advertising->enableScanResponse(true);
     if (!advertising->setScanResponseData(scanResponse)) LOG_ERR("BLE", "scan response refused");
@@ -1325,12 +1326,16 @@ struct BleLinkRuntime {
   // through end(): a reading session parks and unparks many times over, and
   // NimBLEDevice::init/deinit is the pair that cannot survive being cycled.
   void park() {
+    const bool wasActive = hasPeer() || isAdvertising();
     if (server) {
       server->advertiseOnDisconnect(false);
       for (const uint16_t handle : server->getPeerDevices()) server->disconnect(handle);
     }
     NimBLEDevice::stopAdvertising();
     waitForHostQuiet();
+    // Give the controller one brief tick after HCI teardown so it enters modem
+    // sleep before CPU light sleep stops clocks.
+    if (wasActive) delay(10);
   }
 
   // Back on the air. The advertiser is the only thing a phone can find, so this
@@ -1567,6 +1572,16 @@ void BleLink::unparkRadio() {
   LOG_INF("BLE", "radio advertising");
 }
 
+void BleLink::setFastAdvertising(const bool fast) {
+  if (!ble_) return;
+  ble_->setAdvertisingInterval(fast, !radioParked_ && !sleeping_);
+}
+
+bool BleLink::isRadioQuietForDoze() const {
+  if (!ble_) return true;
+  return radioParked_ && !ble_->hasPeer() && !ble_->isAdvertising();
+}
+
 void BleLink::prepareForDeepSleep() {
   if (!ble_) return;
   // Before the card work below and before the radio goes quiet: nothing may
@@ -1731,6 +1746,7 @@ void BleLink::openPairingWindow() {
   // A fresh window starts with a clean attempt count; a running lockout stays.
   if (!pairingWindowRequested_.exchange(true)) failedPairings_.store(0);
   authErrorMessage_.clear();
+  setFastAdvertising(true);
   LOG_INF("BLE", "pairing window open");
   statusDirty_ = true;
   notifyObserver();
@@ -1738,6 +1754,7 @@ void BleLink::openPairingWindow() {
 
 void BleLink::closePairingWindow() {
   if (pairingWindowRequested_.exchange(false)) LOG_INF("BLE", "pairing window closed");
+  if (!bleDutyCycle.windowOpen()) setFastAdvertising(false);
   statusDirty_ = true;
 }
 
@@ -1952,6 +1969,7 @@ void BleLink::waitForWork(const unsigned long ms) {
 }
 
 void BleLink::enqueueBleConnected(const uint16_t connHandle) {
+  noteInbound();
   BleEvent event{BleEventType::CONNECTED, {}};
   event.connHandle = connHandle;
   enqueueBleEvent(std::move(event));
@@ -1965,6 +1983,7 @@ void BleLink::enqueueBleDisconnected(const uint16_t connHandle) {
 
 void BleLink::enqueueSecurityResult(const uint16_t connHandle, const bool accepted, const bool newBond,
                                     const std::string& peerIdAddress) {
+  if (accepted) noteInbound();
   BleEvent event{BleEventType::SECURITY, peerIdAddress};
   event.connHandle = connHandle;
   event.accepted = accepted;
@@ -2053,6 +2072,10 @@ void BleLink::processBleEvents() {
 void BleLink::onBleConnected(const uint16_t connHandle) {
   // A connection that has already gone again; its disconnect follows.
   if (connHandle != connHandle_.load()) return;
+  radioParked_ = false;
+  parked_ = false;
+  parkNextMs_ = 0;
+  noteInbound();
   helloAccepted_ = false;
   authHandle_ = NO_CONNECTION;
   hostPaired_ = false;
@@ -2063,9 +2086,9 @@ void BleLink::onBleConnected(const uint16_t connHandle) {
   pendingPairLinkAlive_ = false;
   connectedAtMs_ = millis();
   securedAtMs_ = 0;
-  // The connect callback already asked for the fast interval.
+  // Interval tuning starts once the link is encrypted (updateLinkInterval()).
   linkMode_ = LinkMode::FAST;
-  linkAttempts_ = 1;
+  linkAttempts_ = 0;
   linkFastStep_ = 0;
   linkLastBulkMs_ = connectedAtMs_;
   linkConnectHold_ = true;
@@ -2079,6 +2102,7 @@ void BleLink::onSecurityResult(const BleEvent& event) {
   // The passkey, if one was showing, leaves the screen either way.
   notifyObserver();
   if (!event.accepted || event.connHandle != connHandle_.load()) return;
+  noteInbound();
   securedAtMs_ = millis();
   // hello and the first sync follow; run them fast even if a slow pairing let
   // the connect hold lapse into the idle interval.
@@ -2123,7 +2147,7 @@ void BleLink::onBleDisconnected(const uint16_t) {
       deviceNonce_ = makeNonceHex();
       noteSessionAuth();
       setState(State::ADVERTISING);
-      if (ble_) ble_->startAdvertising();
+      if (ble_ && !radioParked_ && !sleeping_) ble_->startAdvertising();
       return;
     }
     // Report it, then fall through to the same cleanup every disconnect gets.
@@ -2143,7 +2167,9 @@ void BleLink::onBleDisconnected(const uint16_t) {
   deviceNonce_ = makeNonceHex();
   noteSessionAuth();
   setState(State::ADVERTISING);
-  if (ble_) ble_->startAdvertising();
+  // A disconnect queued by parkRadio() or prepareForDeepSleep() arrives here on
+  // the next tick; never restart advertising while the radio is parked or sleeping.
+  if (ble_ && !radioParked_ && !sleeping_) ble_->startAdvertising();
   // The header carries the BLE mark; with the peer gone it must stop saying so.
   if (!activityManager.isReaderActivity()) activityManager.requestUpdate();
 }
@@ -3041,6 +3067,7 @@ int BleLink::onL2capEvent(ble_l2cap_event* event) {
       xSemaphoreTake(eventMutex_, portMAX_DELAY);
       ble_->l2capChan = event->connect.chan;
       xSemaphoreGive(eventMutex_);
+      noteInbound();
       if (haveInfo) {
         LOG_INF("BLE", "L2CAP channel open: our SDU %u B, peer SDU %u B", static_cast<unsigned>(info.our_coc_mtu),
                 static_cast<unsigned>(info.peer_coc_mtu));
@@ -3066,6 +3093,7 @@ int BleLink::onL2capEvent(ble_l2cap_event* event) {
     case BLE_L2CAP_EVENT_COC_DATA_RECEIVED: {
       os_mbuf* sdu = event->receive.sdu_rx;
       if (!sdu) return 0;
+      noteInbound();
       const unsigned long nowMs = millis();
       // The channel has no receive buffer now: NimBLE handed this one up and
       // cleared the slot (ble_l2cap_coc.c:289-290). Arming a fresh one is what
@@ -3122,6 +3150,7 @@ int BleLink::onL2capEvent(ble_l2cap_event* event) {
     }
 
     case BLE_L2CAP_EVENT_COC_TX_UNSTALLED: {
+      noteInbound();
       xSemaphoreTake(eventMutex_, portMAX_DELAY);
       ble_->l2capTxStalled = false;
       xSemaphoreGive(eventMutex_);
@@ -3351,10 +3380,16 @@ void BleLink::updateLinkInterval() {
   const uint16_t handle = connHandle_.load();
   if (handle == NO_CONNECTION || !eventMutex_ || linkMode_ == LinkMode::NONE) return;
   const unsigned long nowMs = millis();
+  // Do not issue LL_CONNECTION_UPDATE_REQ while bond encryption / pairing is
+  // still negotiating; relax only if an unsecured peer lingers past the hold.
+  if (!linkSecure_.load() && nowMs - connectedAtMs_ < LINK_CONNECT_HOLD_MS) return;
   const bool bulk = ((transferOpen_ || pendingCommit_) &&
                      (transferKind_ == TransferKind::BOOK || transferKind_ == TransferKind::BMP ||
                       transferKind_ == TransferKind::FIRMWARE)) ||
                     (downloadOpen_ && (transferKind_ == TransferKind::BOOK || transferKind_ == TransferKind::LIBRARY));
+  // Let DLE (251 B) and 2M PHY negotiation triggered at encryption complete
+  // settle before issuing a connection-interval update.
+  if (linkSecure_.load() && !bulk && (securedAtMs_ == 0 || nowMs - securedAtMs_ < 300UL)) return;
   if (bulk) {
     linkLastBulkMs_ = nowMs;
     linkConnectHold_ = false;
@@ -4128,7 +4163,7 @@ void BleLink::applyDeviceName() {
   const std::string name = SETTINGS.effectiveDeviceName();
   if (name == ble_->advertisedName) return;
   const bool connected = ble_->hasPeer();
-  ble_->setAdvertisedName(name);
+  ble_->setAdvertisedName(name, !radioParked_ && !sleeping_);
   LOG_INF("BLE", "device name now '%s'%s", name.c_str(), connected ? " (advertised after this connection)" : "");
 }
 
@@ -4613,10 +4648,30 @@ void BleLink::noteLibraryChanged() {
   statusDirty_ = true;
 }
 
+void BleLink::waitForNotifyFlush() const {
+  if (!isPeerConnected()) return;
+  uint32_t waitMs = 180;
+  if (eventMutex_) {
+    xSemaphoreTake(eventMutex_, portMAX_DELAY);
+    if (linkParams_.valid && linkParams_.intervalUnits > 0) {
+      // One full connection interval (1.25 ms units) plus link-layer headroom.
+      const uint32_t itvlMs = (static_cast<uint32_t>(linkParams_.intervalUnits) * 5U + 3U) / 4U;
+      waitMs = std::clamp<uint32_t>(itvlMs + 60U, 120U, 250U);
+    }
+    xSemaphoreGive(eventMutex_);
+  }
+  const unsigned long start = millis();
+  while (isPeerConnected() && millis() - start < waitMs) {
+    resetTaskWatchdogIfSubscribed();
+    delay(10);
+  }
+}
+
 void BleLink::notifySleeping() {
   refreshPingSnapshot(pingLibDirty_);
   sleeping_ = true;
   publishStatusNow();
+  waitForNotifyFlush();
 }
 
 void BleLink::notifyParking(const uint32_t nextWindowMs) {
@@ -4625,6 +4680,7 @@ void BleLink::notifyParking(const uint32_t nextWindowMs) {
   parked_ = true;
   parkNextMs_ = nextWindowMs;
   publishStatusNow();
+  waitForNotifyFlush();
 }
 
 void BleLink::publishStatus() {

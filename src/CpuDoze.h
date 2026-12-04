@@ -39,6 +39,11 @@ void begin();
 // fails or the platform refused, and the caller then waits the ordinary way.
 bool doze(uint32_t ms, const Preconditions& pre);
 
+// Maximum light-sleep slice length before a timer wake. Uses 250 ms until a
+// real touch-IRQ GPIO wake confirms the hardware's interrupt line wakes light
+// sleep (or immediately 2000 ms when touch input is disabled).
+uint32_t recommendedSliceMs(bool touchEnabled);
+
 // Hand the sleep configuration back before the device enters DEEP sleep.
 //
 // MUST be called on every path to deep sleep. The timer and GPIO wake sources

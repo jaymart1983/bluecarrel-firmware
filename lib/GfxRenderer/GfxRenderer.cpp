@@ -2509,7 +2509,13 @@ void GfxRenderer::copyGrayscaleLsbBuffers() const { display.copyGrayscaleLsbBuff
 void GfxRenderer::copyGrayscaleMsbBuffers() const { display.copyGrayscaleMsbBuffers(frameBuffer); }
 
 void GfxRenderer::displayGrayBuffer() const {
-  display.displayGrayBuffer(fadingFix);
+  // On X4 Pro SSD1677, turnOff appends bits 0x03 (ANALOG_OFF|CLOCK_OFF) onto
+  // the 0xCC grayscale waveform (0xCF), shutting down the HV booster at the
+  // end of the pass with zero extra refresh latency.
+  const bool autoPowerOff =
+      fadingFix || (BoardConfig::isX4Pro() &&
+                    BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::SSD1677);
+  display.displayGrayBuffer(autoPowerOff);
   // NOT a scrub -- the opposite. This push drives every pixel on the panel, so
   // by the time it returns there is nothing left to clear. Running a pending
   // scrub here would flash a panel that is already clean: the change budget

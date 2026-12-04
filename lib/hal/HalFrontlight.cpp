@@ -6,6 +6,7 @@
 
 HalFrontlight HalFrontlight::instance;
 
+#ifndef FREEINK_FRONTLIGHT_LS
 namespace {
 // The LEDC-driven frontlight pads, or -1. Boards whose light is behind a PMIC
 // or on I2C have no ESP pad to park.
@@ -15,10 +16,14 @@ void ledPads(int8_t& cool, int8_t& warm) {
   warm = fl.viaPm1Pwm ? BoardConfig::PIN_UNASSIGNED : fl.gpioWarm;
 }
 }  // namespace
+#endif
 
 void HalFrontlight::begin(const uint8_t brightness, const uint8_t warmth, const bool on) {
   if (!manager.present()) return;
 
+#ifdef FREEINK_FRONTLIGHT_LS
+  manager.releaseOnWake();
+#else
   // parkForDeepSleep() left the pads held, and a held pad ignores the LEDC
   // drive. Released unconditionally: nothing in RAM survives the wake reset to
   // say whether they were parked, and releasing an unheld pad is a no-op.
@@ -28,6 +33,7 @@ void HalFrontlight::begin(const uint8_t brightness, const uint8_t warmth, const 
   for (const int8_t pin : {cool, warm}) {
     if (pin >= 0) gpio_hold_dis(static_cast<gpio_num_t>(pin));
   }
+#endif
 
   manager.begin();
   lastBrightness = brightness > 100 ? 100 : brightness;
@@ -83,6 +89,12 @@ void HalFrontlight::parkForDeepSleep() {
   closeEnergySegment();
   lit = false;
   manager.setBrightness(0);
+#ifdef FREEINK_FRONTLIGHT_LS
+  // Stops both IDF LEDC KEEP_ALIVE channels, releases the RC_FAST sleep
+  // refcount, and latches both pads LOW through deep sleep.
+  manager.park();
+  LOG_INF("LIGHT", "Frontlight parked for deep sleep (LEDC stopped, pads held low)");
+#else
   const bool activeHigh = BoardConfig::ACTIVE.frontlight.activeHigh;
   int8_t cool = BoardConfig::PIN_UNASSIGNED;
   int8_t warm = BoardConfig::PIN_UNASSIGNED;
@@ -100,4 +112,5 @@ void HalFrontlight::parkForDeepSleep() {
     gpio_hold_en(g);
   }
   LOG_INF("LIGHT", "Frontlight parked for deep sleep (pads %d/%d held off)", cool, warm);
+#endif
 }

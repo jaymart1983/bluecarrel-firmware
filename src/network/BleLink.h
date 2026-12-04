@@ -115,7 +115,13 @@ class BleLink {
   void parkRadio();
   void noteInbound();
   void unparkRadio();
+  // Fast (100-150 ms) during short sync/pairing windows so Android's low-power
+  // scan catches the first beacon; balanced (250-350 ms) while awake outside a book.
+  void setFastAdvertising(bool fast);
   bool radioParked() const { return radioParked_; }
+  // True only when parked AND no peer or advertiser is active, so CPU light
+  // sleep cannot stop clocks under a live BLE event.
+  bool isRadioQuietForDoze() const;
   // Milliseconds since the phone last sent anything, or UINT32_MAX if it has
   // sent nothing since the stack came up.
   uint32_t msSinceInbound() const {
@@ -712,6 +718,9 @@ class BleLink {
   // Enforces the hello and secure-link timeouts and ends a finished lockout.
   void checkConnectionDeadlines();
   void disconnectPeer(const char* reason);
+  // Gives a queued status notification (parked / sleeping) one connection
+  // interval to reach the air before HCI_Disconnect flushes the TX queue.
+  void waitForNotifyFlush() const;
   void onControlWrite(const std::string& value);
   // `arrivalMs`: when the host task queued the frame.
   void onDataWrite(const std::string& value, unsigned long arrivalMs);

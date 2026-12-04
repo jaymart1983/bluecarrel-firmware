@@ -68,4 +68,8 @@ void noteSleep(const char* reason);
 // sees the lines this session has already produced.
 void flush();
 
+// Milliseconds until a pending frontlight settle or buffered SD flush is due,
+// or UINT32_MAX when nothing is pending.
+uint32_t msUntilNextWork();
+
 }  // namespace power_log

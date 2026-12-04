@@ -88,6 +88,8 @@ class FirmwareWatcher {
 
   Phase phase_ = Phase::IDLE;
   unsigned long lastPollMs_ = 0;
+  bool initialPollDone_ = false;
+  uint32_t lastCheckedGeneration_ = 0;
   Fingerprint print_;
 
   // Hashing state, live only in Phase::HASHING.

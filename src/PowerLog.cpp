@@ -496,4 +496,21 @@ void flush() {
   flushNow();
 }
 
+uint32_t msUntilNextWork() {
+  if (!started || sealed) return UINT32_MAX;
+  const uint32_t now = millis();
+  uint32_t waitMs = UINT32_MAX;
+  if (lightPending) {
+    const uint32_t elapsed = now - lightChangedMs;
+    const uint32_t rem = elapsed >= LIGHT_SETTLE_MS ? 0 : LIGHT_SETTLE_MS - elapsed;
+    if (rem < waitMs) waitMs = rem;
+  }
+  if (pendingLen != 0) {
+    const uint32_t elapsed = now - lastFlushMs;
+    const uint32_t rem = elapsed >= FLUSH_INTERVAL_MS ? 0 : FLUSH_INTERVAL_MS - elapsed;
+    if (rem < waitMs) waitMs = rem;
+  }
+  return waitMs;
+}
+
 }  // namespace power_log

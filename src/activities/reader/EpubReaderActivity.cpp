@@ -165,6 +165,11 @@ StrId orientationLabelFor(const uint8_t orientation) {
 
 EpubReaderActivity::~EpubReaderActivity() {
   ImageBlock::setExtractor(nullptr, nullptr);
+  if (syncJumpPromptActive) {
+    overlayPopup.dismiss();
+    overlayPopup.setTouchBack(true);
+    syncJumpPromptActive = false;
+  }
   discardOverlayPage();  // free the overlay's page snapshot if one is held
 
   if (footnoteDepth > 0 && epub) {
@@ -220,6 +225,7 @@ bool EpubReaderActivity::loadBook() {
     uint8_t data[10];
     int dataSize = f.read(data, sizeof(data));
     if (dataSize == 4 || dataSize == 6 || dataSize == 10) {
+      hasLocalSavedProgress = true;
       currentSpineIndex = data[0] + (data[1] << 8);
       nextPageNumber = data[2] + (data[3] << 8);
       // A saved position can now outlive the file it was saved against: the
@@ -363,33 +369,74 @@ void EpubReaderActivity::loop() {
 
   // A position that arrived from another device while this book was closed.
   //
-  // Resolved HERE rather than when it was received, because it is expressed as a
-  // spine item plus a fraction and turning that into a page needs the book open
-  // and the section paginated -- neither of which is true inside a BLE transfer.
-  //
-  // Consumed exactly once, whatever the outcome. A jump that survived would drag
-  // the book back to another device's position on every single open.
-  if (!syncJumpChecked) {
+  // Checked once the current page has rendered so the prompt sits over the
+  // book and can be compared against the live local position. Strictly
+  // forward-only: a synced position behind or at the reader's current spot is
+  // silently discarded, and a forward one asks before moving.
+  if (!syncJumpChecked && section && !section->isBuilding() && lastRenderCompleteMs != 0 && !RenderLock::peek()) {
     syncJumpChecked = true;
-    uint16_t jumpSpine = 0;
-    uint16_t jumpCount = 0;
-    float jumpFraction = 0.0f;
+    ProgressFile::SyncJumpRecord jump;
     const std::string cachePath = epub->getCachePath();
-    if (ProgressFile::readSyncJump(cachePath, jumpSpine, jumpFraction, jumpCount)) {
-      ProgressFile::clearSyncJump(cachePath);
+    if (ProgressFile::readSyncJump(cachePath, jump)) {
       const int spineCount = epub->getSpineItemsCount();
-      if (spineCount > 0 && static_cast<int>(jumpCount) == spineCount && static_cast<int>(jumpSpine) < spineCount) {
-        LOG_INF("ERS", "Applying synced position: spine %u frac %.4f", static_cast<unsigned>(jumpSpine),
-                static_cast<double>(jumpFraction));
-        jumpToSpine(static_cast<int>(jumpSpine), jumpFraction);
+      const int estPages = section->estimatedTotalPages();
+      const float curChapterFrac =
+          (estPages > 0) ? static_cast<float>(section->currentPage) / static_cast<float>(estPages) : 0.0f;
+      const float curPercent = epub->calculateProgress(currentSpineIndex, curChapterFrac);
+
+      const bool hasMatchingSpine = spineCount > 0 && jump.spineCount > 0 &&
+                                    static_cast<int>(jump.spineCount) == spineCount &&
+                                    static_cast<int>(jump.spineIndex) < spineCount;
+      float targetPercent = 0.0f;
+      bool strictlyForward = false;
+
+      if (hasMatchingSpine) {
+        const bool spineAhead =
+            !hasLocalSavedProgress || static_cast<int>(jump.spineIndex) > currentSpineIndex ||
+            (static_cast<int>(jump.spineIndex) == currentSpineIndex && jump.fraction > curChapterFrac + 0.01f);
+        targetPercent = (jump.percentBp > 0) ? (static_cast<float>(jump.percentBp) / 10000.0f)
+                                             : epub->calculateProgress(static_cast<int>(jump.spineIndex), jump.fraction);
+        strictlyForward = spineAhead && (hasLocalSavedProgress ? (targetPercent > curPercent + 0.0005f) : (targetPercent > 0.0f));
+      } else if (jump.percentBp > 0) {
+        targetPercent = static_cast<float>(jump.percentBp) / 10000.0f;
+        strictlyForward = hasLocalSavedProgress ? (targetPercent > curPercent + 0.005f) : (targetPercent > 0.0f);
+      }
+
+      if (!strictlyForward) {
+        ProgressFile::clearSyncJump(cachePath);
+        LOG_INF("ERS", "Ignoring non-forward synced position (target=%.2f%% local=%.2f%%)",
+                static_cast<double>(targetPercent * 100.0f), static_cast<double>(curPercent * 100.0f));
+      } else {
+        pendingJumpHasSpine = hasMatchingSpine;
+        pendingJumpSpine = static_cast<int>(jump.spineIndex);
+        pendingJumpFraction = jump.fraction;
+        pendingJumpPercent = std::clamp(targetPercent * 100.0f, 0.0f, 100.0f);
+
+        char titleBuf[64];
+        snprintf(titleBuf, sizeof(titleBuf), tr(STR_SYNC_FORWARD_TITLE), static_cast<double>(pendingJumpPercent));
+        const char* const options[2] = {tr(STR_SYNC_JUMP_FORWARD), tr(STR_SYNC_STAY_HERE)};
+        overlayPopup.setTouchBack(false);
+        overlayPopup.show(titleBuf, options, 2, 0, [this](const int idx) {
+          syncJumpPromptActive = false;
+          overlayPopup.setTouchBack(true);
+          if (epub) ProgressFile::clearSyncJump(epub->getCachePath());
+          if (idx == 0) {
+            if (pendingJumpHasSpine) {
+              LOG_INF("ERS", "User confirmed forward sync jump: spine %d frac %.4f", pendingJumpSpine,
+                      static_cast<double>(pendingJumpFraction));
+              jumpToSpine(pendingJumpSpine, pendingJumpFraction);
+            } else {
+              LOG_INF("ERS", "User confirmed forward sync jump: %.2f%%", static_cast<double>(pendingJumpPercent));
+              jumpToPercent(pendingJumpPercent);
+            }
+          } else {
+            requestUpdate();
+          }
+        });
+        syncJumpPromptActive = true;
+        paintOverlayPopup();
         return;
       }
-      // The sender measured a different file -- a re-conversion, or another
-      // copy of the same title. Its spine indices do not describe this book, so
-      // the jump is dropped rather than applied to whatever chapter happens to
-      // sit at that index. The sender publishes a percentage for this case.
-      LOG_INF("ERS", "Ignoring synced position: spine count %u != this book's %d", static_cast<unsigned>(jumpCount),
-              spineCount);
     }
   }
 
@@ -574,6 +621,28 @@ void EpubReaderActivity::loop() {
   if (showDictionaryMessage && (millis() - dictionaryMessageTime) >= ReaderUtils::BOOKMARK_MESSAGE_DURATION_MS) {
     showDictionaryMessage = false;
     requestUpdate();
+  }
+
+  if (syncJumpPromptActive) {
+    lastPageTurnTime = millis();
+    if (overlayPopup.isActive()) {
+      overlayPopup.handleInput(mappedInput, [this] {
+        if (overlayPopup.isActive()) {
+          paintOverlayPopup();
+        } else if (syncJumpPromptActive) {
+          syncJumpPromptActive = false;
+          overlayPopup.setTouchBack(true);
+          if (epub) ProgressFile::clearSyncJump(epub->getCachePath());
+          requestUpdate();
+        }
+      });
+      return;
+    }
+    syncJumpPromptActive = false;
+    overlayPopup.setTouchBack(true);
+    if (epub) ProgressFile::clearSyncJump(epub->getCachePath());
+    requestUpdate();
+    return;
   }
 
   // The toolbar reader menu owns all input while shown, ahead of the automatic page turn
@@ -1675,6 +1744,9 @@ void EpubReaderActivity::renderBook() {
     // residue a FAST differential leaves under the chrome has not shown in
     // practice; restore a HALF cleanup here if text ever visibly ghosts
     // through the sheet (see #2190 for the mechanism).
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  } else if (syncJumpPromptActive && overlayPopup.isActive()) {
+    overlayPopup.render(renderer);
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   }
 }

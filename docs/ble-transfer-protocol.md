@@ -852,10 +852,10 @@ The payload is a JSON array, one object per book:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `filename` | string | Path relative to `/Books`, exactly as `library` reported it. Required. |
-| `location` | string | Hex-encoded saved position (see [Position encoding](#position-encoding)). Required. |
+| `location` | string | Hex-encoded saved position (see [Position encoding](#position-encoding)). Optional when `spine`/`spine_n`/`spine_frac` or `pct` is supplied for a remote forward jump. |
 | `timestamp` | number | UTC epoch seconds at which the app believes that position was reached. Required. |
-| `pct` | number | Optional. Progress through the book, `0`–`1`, stored beside the position so the library screen can show it without opening the book. Absent leaves the stored value alone. |
-| `spine`, `spine_n`, `spine_frac` | number | Optional, all or none. A position from another reading system: spine item index, the spine item count the sender measured, and a fraction `0`–`1` through that item. The reader checks `spine_n` against its own copy when it opens the book and ignores the jump if they differ. |
+| `pct` | number | Optional. Progress through the book, `0`–`1`, used to enforce forward-only ordering and stored beside the position so the library screen can show it without opening the book. Absent leaves the stored value alone. |
+| `spine`, `spine_n`, `spine_frac` | number | Optional, all or none. A position from another reading system: spine item index, the spine item count the sender measured, and a fraction `0`–`1` through that item. The reader checks `spine_n` against its own copy when it opens the book and falls back to `pct` if they differ. |
 
 Nothing is written until the whole batch is on the card and its SHA-256 matches, so a transfer cut short cannot
 half-apply.
@@ -863,10 +863,17 @@ half-apply.
 ### Conflict rule
 
 An entry is applied **only if `timestamp` is strictly newer than the timestamp stored beside the device's own saved
-position for that book.** Otherwise it is skipped and reported `skipped_older`.
+position for that book AND the incoming position is strictly ahead of the device's current progress (forward-only).**
+Otherwise it is skipped and reported `skipped_older`.
 
 - Both sides normally have a real timestamp: the device stamps its own saves from a clock that is running from first
   boot (see [Device clock](#device-clock)), so "two dates, compared" is the ordinary case.
+- **Forward-only:** when `pct` is supplied and is not strictly greater than the device's stored progress (or an EPUB
+  `spine` index is behind local `progress.bin`), the entry is skipped as `skipped_older` even with a newer `timestamp`.
+- **On-device confirmation:** remote jumps without a native `location` (carrying `spine`/`spine_n`/`spine_frac` and/or
+  `pct`) are staged in `syncjump.bin` without overwriting local `progress.bin` or `progress.time`. When the user opens
+  the book, the reader verifies the target is strictly ahead of the live position and prompts *"Jump ahead to X.X%?"*
+  (**Jump forward** / **Stay here**), clearing `syncjump.bin` after the choice and never moving backwards.
 - A device timestamp that is **unknown counts as the oldest possible**, so any valid incoming timestamp wins. Unknown
   now means only: the position was saved by firmware older than this feature, its sidecar was lost or torn, or the
   board has no RTC.
@@ -881,8 +888,8 @@ is the ordinary case. Every entry gets one of:
 
 | Result | Meaning |
 | --- | --- |
-| `applied` | Written, and stamped with the incoming `timestamp`. |
-| `skipped_older` | The device's own save is at least as new. |
+| `applied` | Written (or staged in `syncjump.bin` for on-device forward-jump confirmation). |
+| `skipped_older` | The device's own save is at least as new or already at/ahead of the incoming position. |
 | `not_found` | No such file under `/Books`. |
 | `unsupported` | A file extension the reader cannot open, so it has no position format. |
 | `invalid` | Malformed `filename`, `location` or `timestamp`, or a `location` length the book's reader does not write. |

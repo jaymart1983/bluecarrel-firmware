@@ -124,11 +124,11 @@ ApplyResult applyProgress(const char* booksRoot, const std::string& relativePath
   // for overwriting a position; there is no "just apply it anyway" path.
   if (!HalClock::isPlausibleEpoch(timestamp)) return ApplyResult::INVALID;
 
-  // A spine jump may arrive with NO location, and that is legitimate: the sender
-  // is another reading system whose own position encoding means nothing here, so
-  // it sent a spine item and a fraction instead. Everything else -- the
-  // timestamp rule, the file check, the cache directory -- applies unchanged.
-  const bool jumpOnly = locationHex.empty() && jump.present;
+  // Remote progress without a native progress.bin location arrives as a spine
+  // jump and/or book percentage. Stage it in syncjump.bin so the reader can
+  // verify it is strictly forward and prompt the user on open without
+  // overwriting local progress.bin or progress.time.
+  const bool jumpOnly = locationHex.empty() && (jump.present || percentBp > 0);
 
   uint8_t location[MAX_PROGRESS_BYTES] = {};
   size_t locationLen = 0;
@@ -140,65 +140,87 @@ ApplyResult applyProgress(const char* booksRoot, const std::string& relativePath
   const std::string fullPath = std::string(booksRoot) + "/" + relativePath;
   if (!Storage.exists(fullPath.c_str())) return ApplyResult::NOT_FOUND;
 
-  // Non-empty: isSupportedBookName() above already established the extension.
   const std::string cachePath = cachePathForBook(fullPath);
 
-  // Strictly-newer-wins. The device's own saves are stamped from a clock that
-  // HalClock::begin() starts at the firmware's build epoch on first boot, so a
-  // position this firmware wrote effectively always has a stamp and this is the
-  // ordinary path: two real timestamps, compared.
-  //
-  // The unknown branch below remains for what it was always for -- a
-  // progress.bin written by firmware older than the sidecar, a book whose
-  // sidecar was lost or torn, or a board with no RTC at all. Unknown still
-  // counts as the oldest possible time, so any valid incoming stamp wins.
   uint32_t deviceEpoch = 0;
-  if (ProgressFile::readSavedTime(cachePath, deviceEpoch)) {
+  uint16_t devicePercentBp = 0;
+  bool hasDevicePercent = false;
+  if (ProgressFile::readSidecar(cachePath, deviceEpoch, devicePercentBp, hasDevicePercent)) {
     if (timestamp <= deviceEpoch) {
       LOG_DBG(TAG, "Skipping %s: incoming %lu is not newer than %lu", relativePath.c_str(),
               static_cast<unsigned long>(timestamp), static_cast<unsigned long>(deviceEpoch));
       return ApplyResult::SKIPPED_OLDER;
     }
+    // Strictly forward-only: never move a book backwards even when a remote row
+    // carries a newer timestamp.
+    if (hasDevicePercent && percentBp > 0 && percentBp <= devicePercentBp) {
+      LOG_DBG(TAG, "Skipping %s: incoming %u bp is not ahead of local %u bp", relativePath.c_str(),
+              static_cast<unsigned>(percentBp), static_cast<unsigned>(devicePercentBp));
+      return ApplyResult::SKIPPED_OLDER;
+    }
   } else {
-    LOG_DBG(TAG, "%s has no saved timestamp (legacy or clockless save); incoming %lu wins", relativePath.c_str(),
+    LOG_DBG(TAG, "%s has no saved timestamp (legacy or clockless save); incoming %lu evaluated", relativePath.c_str(),
             static_cast<unsigned long>(timestamp));
   }
 
-  // A book that was never opened has no cache directory yet; the reader creates
-  // it on open, so create it here too rather than dropping the position.
+  // Additional forward guard for EPUB spine jumps when local progress.bin exists
+  // without a v2 percent sidecar.
+  if (jump.present && FsHelpers::hasEpubExtension(relativePath)) {
+    uint8_t localBlob[MAX_PROGRESS_BYTES] = {};
+    size_t localLen = 0;
+    if (readProgressBlob(cachePath, localBlob, localLen) && localLen >= 2) {
+      const uint16_t localSpine = static_cast<uint16_t>(localBlob[0] | (localBlob[1] << 8));
+      if (jump.spineIndex < localSpine) {
+        LOG_DBG(TAG, "Skipping %s: incoming spine %u is behind local spine %u", relativePath.c_str(),
+                static_cast<unsigned>(jump.spineIndex), static_cast<unsigned>(localSpine));
+        return ApplyResult::SKIPPED_OLDER;
+      }
+    }
+  }
+
   if (!Storage.ensureDirectoryExists(cachePath.c_str())) {
     LOG_ERR(TAG, "Could not create cache dir for %s", relativePath.c_str());
     return ApplyResult::WRITE_FAILED;
   }
-  // The jump first. If the position write below fails the book still lands in
-  // the right place on open, which is a better failure than a stamped position
-  // pointing nowhere.
-  if (jump.present) {
-    if (!ProgressFile::writeSyncJump(cachePath, jump.spineIndex, jump.fraction, jump.spineCount)) {
-      LOG_ERR(TAG, "Could not write sync jump for %s", relativePath.c_str());
-      if (jumpOnly) return ApplyResult::WRITE_FAILED;
-    } else {
-      LOG_DBG(TAG, "Sync jump for %s: spine %u/%u frac %.4f", relativePath.c_str(),
-              static_cast<unsigned>(jump.spineIndex), static_cast<unsigned>(jump.spineCount),
-              static_cast<double>(jump.fraction));
-    }
-  }
 
   if (jumpOnly) {
-    // No native position to store, so stamp the time alone. The reader resolves
-    // the jump into a real position the next time it opens this book, and that
-    // is when progress.bin gets written.
-    if (!ProgressFile::writeSavedTime(cachePath, timestamp, percentBp)) {
+    // Keep the furthest-forward pending jump if one is already waiting.
+    ProgressFile::SyncJumpRecord existing;
+    if (ProgressFile::readSyncJump(cachePath, existing)) {
+      const bool behindPercent = existing.percentBp > 0 && percentBp > 0 && percentBp <= existing.percentBp;
+      const bool notNewerSamePct = existing.timestamp > 0 && timestamp <= existing.timestamp &&
+                                   (percentBp == 0 || percentBp <= existing.percentBp);
+      if (behindPercent || notNewerSamePct) {
+        LOG_DBG(TAG, "Skipping %s: existing pending jump (%u bp @ %lu) is at least as far ahead",
+                relativePath.c_str(), static_cast<unsigned>(existing.percentBp),
+                static_cast<unsigned long>(existing.timestamp));
+        return ApplyResult::SKIPPED_OLDER;
+      }
+    }
+    const uint16_t sIdx = jump.present ? jump.spineIndex : 0;
+    const float sFrac = jump.present ? jump.fraction : 0.0f;
+    const uint16_t sCnt = jump.present ? jump.spineCount : 0;
+    if (!ProgressFile::writeSyncJump(cachePath, sIdx, sFrac, sCnt, percentBp, timestamp)) {
+      LOG_ERR(TAG, "Could not write sync jump for %s", relativePath.c_str());
       return ApplyResult::WRITE_FAILED;
     }
-    LOG_DBG(TAG, "Applied spine jump for %s @ %lu", relativePath.c_str(), static_cast<unsigned long>(timestamp));
+    LOG_INF(TAG, "Staged forward sync prompt for %s: %u bp (spine %u/%u @ %lu)", relativePath.c_str(),
+            static_cast<unsigned>(percentBp), static_cast<unsigned>(sIdx), static_cast<unsigned>(sCnt),
+            static_cast<unsigned long>(timestamp));
     return ApplyResult::APPLIED;
+  }
+
+  if (jump.present) {
+    if (!ProgressFile::writeSyncJump(cachePath, jump.spineIndex, jump.fraction, jump.spineCount, percentBp,
+                                     timestamp)) {
+      LOG_ERR(TAG, "Could not write sync jump for %s", relativePath.c_str());
+    }
   }
 
   if (!ProgressFile::writeAtomicAt(cachePath, location, locationLen, timestamp, percentBp)) {
     return ApplyResult::WRITE_FAILED;
   }
-  LOG_DBG(TAG, "Applied progress for %s (%u bytes @ %lu)", relativePath.c_str(), static_cast<unsigned>(locationLen),
+  LOG_INF(TAG, "Applied progress for %s (%u bytes @ %lu)", relativePath.c_str(), static_cast<unsigned>(locationLen),
           static_cast<unsigned long>(timestamp));
   return ApplyResult::APPLIED;
 }

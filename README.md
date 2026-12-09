@@ -17,7 +17,7 @@ engine and reading experience; see [Credits](#credits).
 
 ## Quick start
 
-1. **Install the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases)** (`v1.0.27+`) on your phone.
+1. **Install the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases)** (`v1.0.28+`) on your phone.
 2. **Flash this firmware** onto your X4 Pro — either **directly from your Android phone over a USB-C cable** (easiest, no computer needed) or from a computer with `esptool` (recommended if you want a 16 MB backup of stock firmware first). See [First install over USB](#first-install-over-usb) below.
 3. **Make sure your microSD card is formatted FAT32** and inserted in the reader (Bluecarrel stores synced EPUBs and its `.crosspoint/` cache on the card).
 4. **Configure Calibre-Web Automated** with HTTPS, OPDS, and KOReader Sync enabled — see the **[CWA Setup Guide](https://github.com/jaymart1983/bluecarrel-app/blob/main/docs/cwa-setup.md)**, then enter your server URL and login under **More → Calibre** in the app.
@@ -78,11 +78,13 @@ Design: [docs/security-v2.md](./docs/security-v2.md).
 
 ### Option A: Directly from your Android phone (easiest — no computer required)
 
-If you have the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases) (`v1.0.27+`) and a USB-C **data** cable:
+If you have the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases) (`v1.0.28+`) and a USB-C **data** cable:
 
-1. In the Bluecarrel app, tap the **X4 Pro** pill in the top bar → **Firmware**.
-2. Wake the X4 Pro and plug it into your phone with a USB-C data cable.
-3. Tap **Flash latest over USB-C** and approve Android's USB permission prompt. The app downloads the latest signed release, flashes the ESP32-S3, and verifies the write with MD5.
+1. Wake the X4 Pro and plug it into your phone with a USB-C data cable.
+2. In the Bluecarrel app:
+   - **Not paired yet:** tap the **USB-C** pill that appears in the top bar (or **More → Connect over USB-C**), select the Xteink X4 Pro in the USB picker, and approve Android's USB permission prompt.
+   - **Already paired:** a green USB icon appears inside your reader's top-bar pill — tap the pill → **Firmware**.
+3. Tap **Flash latest over USB-C**. The app downloads the latest signed release, flashes the ESP32-S3, and verifies the write with MD5.
 
 *(If you want a 16 MB backup of your reader's stock firmware first so you can revert to stock later, run Option B step 3 on a computer before flashing.)*
 

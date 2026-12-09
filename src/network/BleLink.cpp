@@ -1747,9 +1747,18 @@ void BleLink::openPairingWindow() {
   if (!pairingWindowRequested_.exchange(true)) failedPairings_.store(0);
   authErrorMessage_.clear();
   setFastAdvertising(true);
+  unparkRadio();
   LOG_INF("BLE", "pairing window open");
   statusDirty_ = true;
   notifyObserver();
+}
+
+bool BleLink::formatBleAddress(char* out, const size_t outSize) const {
+  if (!out || outSize < 18) return false;
+  uint8_t mac[6] = {};
+  if (esp_read_mac(mac, ESP_MAC_BT) != ESP_OK) return false;
+  snprintf(out, outSize, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return true;
 }
 
 void BleLink::closePairingWindow() {

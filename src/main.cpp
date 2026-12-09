@@ -1072,6 +1072,35 @@ void loop() {
         logSerial.write(buf, bufferSize);
         logSerial.printf("SCREENSHOT_END\n");
       }
+#if FREEINK_CAP_BLE_TRANSFER
+      else if (cmd == "USB_PAIR") {
+        char bleAddr[18] = {};
+        if (!BLE_LINK.isRunning() || Storage.usbDriveHandoffPending() ||
+            !BLE_LINK.formatBleAddress(bleAddr, sizeof(bleAddr))) {
+          logSerial.printf("USB_PAIR_ERR:ble_unavailable\n");
+          logSerial.flush();
+        } else {
+          activityManager.goToBlePairing();
+          BLE_LINK.openPairingWindow();
+          char safeName[32] = {};
+          const char* rawName = SETTINGS.effectiveDeviceName();
+          size_t outIdx = 0;
+          if (rawName) {
+            for (size_t i = 0; rawName[i] != '\0' && outIdx + 1 < sizeof(safeName); i++) {
+              const char c = rawName[i];
+              if (c >= 0x20 && c < 0x7F && c != '"' && c != '\\') {
+                safeName[outIdx++] = c;
+              }
+            }
+          }
+          if (outIdx == 0) snprintf(safeName, sizeof(safeName), "Bluecarrel");
+          logSerial.printf("USB_PAIR:{\"ble_addr\":\"%s\",\"device_id\":\"%s\",\"name\":\"%s\",\"protocol_version\":2}\n",
+                           bleAddr, BLE_LINK.deviceId().c_str(), safeName);
+          logSerial.flush();
+          LOG_INF("BLE", "USB_PAIR handoff opened pairing window for %s", bleAddr);
+        }
+      }
+#endif
     }
   }
 
@@ -1436,6 +1465,8 @@ void loop() {
       }
       const uint32_t untilLog = power_log::msUntilNextWork();
       if (untilLog < dozeMs) dozeMs = untilLog;
+      const uint32_t untilActivity = activityManager.msUntilNextWork();
+      if (untilActivity < dozeMs) dozeMs = untilActivity;
 
 #if FREEINK_CAP_BLE_TRANSFER
       if (dozeMs < 50 || !cpu_doze::doze(dozeMs, doze)) {

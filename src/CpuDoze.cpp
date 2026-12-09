@@ -15,7 +15,7 @@ namespace {
 constexpr uint8_t MAX_FAILURES = 3;
 constexpr int64_t MIN_USEFUL_US = 2000;
 constexpr uint32_t SLICE_TOUCH_FALLBACK_MS = 250;
-constexpr uint32_t SLICE_LONG_MS = 2000;
+constexpr uint32_t SLICE_LONG_MS = 15000;
 
 bool armed = false;
 bool givenUp = false;

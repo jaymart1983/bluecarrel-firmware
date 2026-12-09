@@ -154,6 +154,11 @@ class BleLink {
   // The passkey the phone must type for the pairing in progress. False when no
   // pairing is in progress.
   bool pairingPasskey(uint32_t& passkey) const;
+  // Formats this reader's uppercase public BLE address ("AA:BB:CC:DD:EE:FF")
+  // into `out` (needs >= 18 bytes). Used by the USB pairing handoff so the
+  // companion app can bond directly without scanning.
+  bool formatBleAddress(char* out, size_t outSize) const;
+  const std::string& deviceId() const { return deviceId_; }
 
   bool hasTrustedHost() const;
   // The saved host's display name, or an empty string when nobody is paired.

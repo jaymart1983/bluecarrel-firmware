@@ -159,6 +159,12 @@ class EpubReaderActivity final : public ReaderActivity {
   void jumpToSpine(int spineIndex, float fraction);
   // A synced position is looked for ONCE per visit to this book.
   bool syncJumpChecked = false;
+  bool syncJumpPromptActive = false;
+  bool hasLocalSavedProgress = false;
+  bool pendingJumpHasSpine = false;
+  int pendingJumpSpine = 0;
+  float pendingJumpFraction = 0.0f;
+  float pendingJumpPercent = 0.0f;
   void onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action);
   void openReaderMenu();
   // Toolbar reader menu (see Overlay above).

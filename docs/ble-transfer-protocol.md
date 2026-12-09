@@ -8,7 +8,8 @@ longer any screen a user has to find and keep open before a phone can reach the 
 Advertising runs at a deliberately slow interval — 1000-1285 ms — because this link is for occasional sync, not
 low latency. A scanning phone still finds the reader within a second or two.
 
-The main client is the **X4 Pro Sync** Android app. `scripts/ble_transfer.py` is a command-line client for testing.
+The main client is the **Bluecarrel** Android app. `scripts/ble_transfer.py` is a command-line test client for
+protocol 1 readers only.
 The X4 Pro build has no Wi-Fi, so this link is its only wireless path: books, reading positions, settings and
 firmware updates all travel over it.
 
@@ -17,94 +18,184 @@ book opens or closes and just before the device goes to sleep. See [Heartbeat fi
 
 ## Compatibility
 
-- Protocol version: `1`
-- Device name: `CrossPoint Transfer`
+- Protocol version: `2`
+- Device name: the reader's `deviceName` setting, or `Bluecarrel` when it is blank (protocol 1 readers advertised
+  `CrossPoint Transfer`). It is sent in the scan response, not the advertisement: the flags and the 128-bit service
+  UUID take 21 of the advertisement's 31 bytes. It is also the GAP Device Name. A new name is advertised at once
+  when no phone is connected, otherwise from the next advertising start. Android may keep showing a cached
+  `BluetoothDevice.getName()`; read the name from the scan record.
 - Service UUID: `6f9f0a00-9b1d-4d1f-9f53-5b6b8b3d0f10`
 
 Clients should discover the service by UUID. The user-visible name is not part of the compatibility contract.
+
+A `hello` or `pair` with any `version` other than `2` is refused. `scripts/ble_transfer.py` speaks only protocol 1 and
+stops when a reader reports `protocol_version` 2 or higher. The design and threat model are in
+[security-v2.md](./security-v2.md).
 
 ## Characteristics
 
 | Name | UUID | Direction | Properties |
 | --- | --- | --- | --- |
-| `control` | `6f9f0a01-9b1d-4d1f-9f53-5b6b8b3d0f10` | client to reader | write with response |
-| `data-in` | `6f9f0a02-9b1d-4d1f-9f53-5b6b8b3d0f10` | client to reader | write, write without response |
-| `status` | `6f9f0a03-9b1d-4d1f-9f53-5b6b8b3d0f10` | reader to client | read, notify (the read and the notification carry *different* documents — see [The Store](#the-store-requests-over-the-notify-channel)) |
+| `control` | `6f9f0a01-9b1d-4d1f-9f53-5b6b8b3d0f10` | client to reader | write with response; encrypted, authenticated link required |
+| `data-in` | `6f9f0a02-9b1d-4d1f-9f53-5b6b8b3d0f10` | client to reader | write, write without response; encrypted, authenticated link required |
+| `status` | `6f9f0a03-9b1d-4d1f-9f53-5b6b8b3d0f10` | reader to client | read (encrypted, authenticated link required), notify (the read and the notification carry *different* documents — see [The Store](#the-store-requests-over-the-notify-channel)) |
 | `data-out` | `6f9f0a04-9b1d-4d1f-9f53-5b6b8b3d0f10` | reader to client | notify |
+
+## Link security
+
+- **LE Secure Connections only**, with bonding and MITM protection. Legacy pairing is refused by the stack.
+- The reader's IO capability is display only, so pairing is **passkey entry**: the reader shows a six-digit passkey on
+  its Settings page and the phone's system pairing dialog asks the user to type it. Every attempt gets a new passkey.
+- **One connection at a time.** A second central is disconnected.
+- Writes to `control` and `data-in` are ignored, and nothing is notified on `status` or `data-out`, unless the one
+  connection is encrypted, authenticated and bonded.
+- Bonds are kept in NimBLE's NVS store. When a new pairing succeeds, the reader deletes every other bond, so it is
+  bonded to one phone. The stored host record stays until `pair` replaces it; **Forget** clears the host and every bond.
+
+### Pairing window
+
+A new bond is accepted only while the pairing window is open:
+
+- It is open while the Settings page is on screen and no phone is paired, or after the user taps **Pair new phone** on
+  that page.
+- It closes when the user leaves the Settings page, and when a `pair` succeeds.
+- With the window closed, a pairing attempt is disconnected and any new bond it produced is deleted. A phone that is
+  already bonded reconnects whether or not the window is open.
+- Three failed attempts (wrong passkey, unauthenticated pairing, or disconnecting while the passkey is shown) lock
+  pairing for 60 s. The Settings page shows the countdown.
+
+### Pair prompt
+
+A phone that is still bonded can send `pair` while the window is closed, for example after the app was reinstalled
+and lost its secret. Any app on a bonded phone could send it, so the reader never accepts it on its own: it asks the
+person holding the reader. Support is advertised as `pair_prompt` in the `features` list of [`about`](#about).
+
+- When a valid `pair` arrives with the window closed, no lockout running and no prompt in the last 30 s, the reader
+  shows **Pair with <host_name>?** with **Allow** and **Deny** over whatever is on screen. A book that is open stays
+  open underneath. The prompt does not close on an outside tap or Back.
+- While it is up, `status` reports `auth_error: "confirm on reader"`. The 20 s `hello` deadline is paused.
+- **Allow** applies the held request exactly as if the window had been open: the stored host is replaced and
+  `status` reports `"paired":true` and `trusted_host`. The app does not resend `pair`; it follows with `hello` as
+  usual. If the phone disconnected before Allow, the host is still stored and its next `hello` authenticates.
+- **Deny**, leaving the prompt any other way, or no answer within 60 s: `auth_error: "pairing denied"`, and the
+  `hello` deadline starts again.
+- Only one prompt starts per 30 s. A `pair` during that time, or while a prompt is up, is refused with
+  `pairing window closed`. During a pairing lockout every `pair` with the window closed gets `pairing window closed`.
+- A malformed `pair` is refused with `invalid pair request` and shows no prompt.
+- Firmware without `pair_prompt` refuses a closed-window `pair` with `pairing window closed`.
+
+### Timeouts and limits
+
+| Condition | Result |
+| --- | --- |
+| Link not encrypted, authenticated and bonded within 90 s of connecting | Disconnected |
+| No accepted `hello` or `pair` within 20 s of the link being secured (paused while a [pair prompt](#pair-prompt) is up) | Disconnected |
+| [Pair prompt](#pair-prompt) not answered within 60 s | `auth_error: "pairing denied"` |
+| Three refused `hello`s on one connection | Disconnected |
+| Three failed pairing attempts | Pairing locked for 60 s |
+
+### Status before authentication
+
+Until a `hello` or `pair` is accepted on the connection, `status` carries only:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `state` | string | Link state |
+| `protocol_version` | number | `2` |
+| `device_id` | string | Reader identity used in the `hello` HMAC. GATT read only. |
+| `device_nonce` | string | Reader nonce for the next `hello`. GATT read only. |
+| `has_trusted_host` | bool | A host record is stored |
+| `pairing_window` | bool | The pairing window is open and not locked |
+| `auth_error` | string | Why the last `hello` or `pair` was refused. Absent when none. |
+
+A notification that does not fit drops `protocol_version` first, then `has_trusted_host` and `pairing_window`, then
+`auth_error`. Book, progress, library, heartbeat and error fields are sent only after authentication.
 
 ## Authentication
 
-First use requires the six-digit code. It is shown in the **Bluetooth** section of the device Settings page (on the
-X4 Pro: Control Centre > Settings; the same page is also **Settings > System > Bluetooth**). The code is shown only
-while no phone is paired: a paired phone reconnects with its saved credential and never needs it. Forgetting the
-phone brings the code back.
+The bond authenticates the phone's Bluetooth stack. On top of it the app and the reader share a 32-byte secret, which
+authenticates the app to the reader and the reader to the app.
+
+The reader stores one host record in NVS (Preferences namespace `bleauth`): `host_id`, `host_name` and the secret. The
+v1 file `/.crosspoint/ble_trusted_hosts.json` is deleted from the SD card; v1 pairings do not carry over.
+
+Field rules used below:
+
+- `host_id`: 1-64 characters, letters, digits, `-` and `_`.
+- `host_name`: cut to 48 bytes; any character outside printable ASCII becomes `?`; empty or missing is stored as
+  `Trusted host`.
+- HMAC key: the **32 raw secret bytes**, not their hex text.
+
+### `pair`
+
+Sent once, on a freshly bonded link, while the pairing window is open. With the window closed the reader asks the
+person holding it first; see [Pair prompt](#pair-prompt).
 
 ```json
-{"op":"hello","version":1,"code":"123456"}
+{"op":"pair","version":2,"host_id":"H","host_name":"Pixel 9","secret":"<64 lowercase hex>"}
 ```
 
-The code is regenerated once per wake, not once per screen, so it is stable for as long as the device stays awake.
-A `hello` with the code and no pairing fields gives a code-only session that is not remembered.
+`secret` is 32 random bytes as 64 lowercase hex characters. On success the reader replaces any stored host, closes the
+pairing window, marks the session authenticated and publishes `status` with `"paired":true` and `trusted_host`.
 
-### Pairing is saved immediately
+`pair` carries no `reader_proof`. The app must follow it with a `hello` on the same connection and check the
+`reader_proof` that hello produces before it trusts the reader.
 
-A client that wants to be remembered includes `pair_host_id`, `pair_host_name` and `pair_secret` in the same `hello`.
-**The reader writes the credential to flash the moment that hello is accepted.** There is no prompt and no later step.
+Refusals, reported as `auth_error`: `pairing window closed`, `invalid pair request`, `could not save the pairing`,
+`pairing denied`. `confirm on reader` is not a refusal: the reader is showing the pair prompt.
 
-This is a behaviour change, and it is the whole reason this document was revised. The reader used to save a trusted
-host only through an on-device prompt that appeared *after a completed authenticated upload*. Every real client saves
-its half of the pairing as soon as it sends `pair_secret`, so a session that paired but never finished an upload left
-the two sides disagreeing: the client held a credential the reader had never kept, its next reconnect authenticated by
-HMAC against nothing, and the refusal used to be shown on an error screen that replaced the six-digit code — the one
-thing needed to recover. Both halves are now committed at the same instant.
-
-The user's consent is the six digits themselves. They were read off the reader's own pairing page and typed into the
-client; there is no second question worth asking.
-
-`save_host` still exists and is still accepted, but it now does nothing except republish `status`: by the time a client
-could send it, the credential is already saved.
-
-### Trusted auth
-
-A paired client reconnects without the code:
+### `hello`
 
 ```json
-{"op":"hello","version":1,"host_id":"…","response":"<64 hex>","host_name":"X4 Pro Sync"}
+{"op":"hello","version":2,"host_id":"H","host_name":"N","client_nonce":"C","response":"R"}
 ```
 
-`response` is HMAC-SHA256, keyed with the saved secret, over this message:
+- `D`: the reader's `device_nonce`, from a GATT read of `status` just before the hello.
+- `I`: the reader's `device_id`, from the same read.
+- `C`: 16 random bytes from the phone as 32 lowercase hex characters, new for every hello.
+- `H`: the `host_id` sent at pairing.
+- `R`: HMAC-SHA256 as 64 lowercase hex characters over
+
+  ```text
+  X4AUTH2|host|{D}|{C}|{H}|{I}
+  ```
+
+The reader compares `R` in constant time. On success it marks the session authenticated, rotates `device_nonce`, and
+publishes `status` with `trusted_host` and `reader_proof`, the HMAC-SHA256 as lowercase hex over
 
 ```text
-{device_nonce}|{host_id}|1
+X4AUTH2|reader|{D}|{C}|{H}|{I}
 ```
 
-`device_nonce` comes from a GATT read of `status` and changes after every accepted trusted hello.
+using the same `D` the hello was computed over. The app must verify `reader_proof` in constant time; no other status
+field makes a reader trusted.
 
-`host_name` is optional. When it is present and differs from the name stored at pairing, the reader renames the
-stored host, so its Settings page shows the client's current name. The name is cut to the stored maximum and any
-character outside printable ASCII becomes `?`.
+Send `host_name` on every hello. When it differs from the stored name, the reader stores the new one.
 
-### When a hello is refused
+`device_nonce` also changes on every disconnect, so read it again after reconnecting.
 
-A refused `hello` is **not** a failed session and never enters `state: "error"`. The link stays up, the code stays on
-the pairing page, and the reason is reported in `status` as `auth_error` — a separate field from `error`, cleared by
-the next accepted hello. This matters because the only recovery from a refused trusted-host hello is to read that code.
+### Refusals
 
-Read `auth_error` together with `has_trusted_host` to tell the cases apart:
+A refused `hello` or `pair` is **not** a failed session and never enters `state: "error"`. The link stays up, any
+earlier authentication on the connection is cleared, and the reason is reported in `status` as `auth_error`, cleared by
+the next accepted hello. Three refused hellos on one connection disconnect it. Any other op sent before authentication
+is refused with `auth_error: "hello required"`.
 
-| `auth_error` | `has_trusted_host` | Meaning |
-| --- | --- | --- |
-| `unknown trusted host` | `false` | Nobody is paired here. Forget the saved credential and pair with the code. |
-| `unknown trusted host` | `true` | A different host is paired. Pair with the code to replace it. |
-| `invalid trusted host auth` | `true` | The credential is for this reader but the signature did not verify. |
-
-`has_trusted_host` is carried in notifications as well as in the GATT read, because a client that only listens to the
-doorbell needs it at exactly the moment its trusted hello was refused.
+| `auth_error` | Meaning |
+| --- | --- |
+| `unsupported protocol version` | `version` is not `2` |
+| `invalid hello` | A field is missing or malformed |
+| `unknown trusted host` | With `has_trusted_host: false`, nobody is paired. With `true`, a different host is paired. |
+| `invalid trusted host auth` | `response` did not verify |
+| `pairing window closed` | `pair` sent while the window is closed and no pair prompt can start (lockout, or another prompt in the last 30 s) |
+| `invalid pair request` | A `pair` field is missing or malformed |
+| `confirm on reader` | Not a refusal. The reader is asking the user to allow a closed-window `pair`. |
+| `pairing denied` | The user chose Deny, or the pair prompt went unanswered for 60 s |
 
 ### Forgetting
 
-The user forgets a phone with **Forget** in the Bluetooth section of the Settings page. There is no protocol operation
-for it: a client cannot make the reader forget anybody. The reader stores one host; pairing another replaces it.
+The user forgets the phone with **Forget** on the Settings page. That deletes the host record and every bond. There is
+no protocol operation for it. To pair again, the phone must first remove the reader from its own Bluetooth settings.
 
 ## Supported Operations
 
@@ -119,36 +210,178 @@ Uploads use `start_put`, binary frames on `data-in`, then `commit`.
 | `size` | number | Total bytes. Required. |
 | `sha256` | string | 64 hex characters over the whole payload. Required. |
 | `replace` | bool | `book` only. `true` overwrites an existing `/Books/<name>`; without it an existing file is refused as `exists`. Replacing the book that is open on screen is refused as `book open`. Default `false`. |
-| `version` | string | `firmware` only, optional. A build stamp such as `20260913.1914`, saved beside the image as `firmware.bin.version` and shown on the update screens. Ignored unless it is at most 32 characters of letters, digits, `.`, `-` or `_`. |
+| `position` | object | `book` only, optional. The reading position to open the book at, applied on commit before the book appears on the shelf. See [Opening position](#opening-position). |
+| `calibre_uuid` | string | `book` only, optional. The Calibre book UUID, 1-64 characters of `0-9`, `A-Z`, `a-z` and `-`. Anything else fails `start_put` with `invalid calibre_uuid`. Stored in the book's metadata sidecar on commit (created when there is none; title, author and the other fields are kept) and reported by `library`. Advertised as `book_uuid`. |
+| `version` | string | `firmware` only, required. The image's build stamp, `yyyyMMdd.HHmm` (for example `20260913.1914`). Saved as `firmware.bin.version`. |
+| `signature` | string | `firmware` only, required. The image signature as lowercase hex, even length, at most 256 characters (see [Signatures](#signatures)). Saved as `firmware.bin.sig`. |
 | `req` | number | Only when answering a Store request. |
-| `resume`, `chunk_size`, `ack_bytes` | bool, number, number | Resumable upload and credit flow-control options. |
+| `transport` | string | `l2cap` to send the frames on the [L2CAP channel](#the-l2cap-channel) instead of `data-in`, or `gatt`. Absent means `gatt`. `l2cap` without an open channel fails with `no channel`; any other value fails with `unsupported transport`. |
+| `resume`, `chunk_size`, `ack_bytes` | bool, number, number | Resumable upload and credit flow-control options. `ack_bytes` may be up to 64 KB over GATT and up to 256 KB with `"transport":"l2cap"`. |
 
 Supported upload kinds:
 
 - `book`: `.epub` saved under `/Books`
 - `bmp`: `.bmp` saved under `/Pictures`
-- `firmware`: `.bin` **dropped into the watched folder** — see [Firmware updates](#firmware-updates). It is validated
-  on commit and then left there; nothing is flashed during the session
+- `firmware`: `.bin` **dropped into the watched folder** — see [Firmware updates](#firmware-updates). Requires
+  `version` and `signature`; without a well-formed pair `start_put` fails with `signature required`. It is validated on
+  commit and then left there; nothing is flashed during the session
 - `progress`: a batch of reading positions to apply to books already on the card (see below)
-- `settings`: a settings document to apply. Refused as `book open` while a book is open
-- `book_meta`: book metadata for the app's library, capped at a small size
+- `settings`: a settings document to apply. Refused as `book open` while a book is open. `deviceName` is trimmed and
+  must then be at most 16 bytes of printable ASCII (`0x20`-`0x7E`); empty means `Bluecarrel`. A name that breaks the
+  rule is ignored and the old name kept; the rest of the document still applies
+- `book_meta`: book metadata for the app's library, capped at a small size. The entry may carry `calibre_uuid`
+  (same rule as on `start_put`; otherwise `invalid calibre_uuid`). Without one, a `calibre_uuid` already in the
+  sidecar is kept
 - `catalog_page`: one screen of the app's Calibre library, answering a `catalog_page` request (see
   [The Store](#the-store-requests-over-the-notify-channel))
 - `catalog_detail`: one book in full, answering a `catalog_detail` request
 
-Downloads use `start_get`, notifications on `data-out`, and one `get_ack` per frame.
+Downloads use `start_get`, notifications on `data-out`, and `get_ack` from the client. See
+[Download frames and acknowledgement](#download-frames-and-acknowledgement).
 
 Supported download kinds:
 
 - `crash_report`: reads `/crash_report.txt`
+- `power_log`: reads `/power_log.csv`, the device's power event log. Plain CSV,
+  `time,pct,mv,uptime_s,event,detail`, appended on wake, sleep, book open/close, frontlight change, BLE
+  connect/disconnect, completed transfer, firmware install, charger in/out and an hourly "still awake"
+  sample. The device rotates it to `/power_log.1.csv` at ~64 KB, which a download does not reach; a
+  `start_get` at `offset: 0` flushes the device's RAM buffer first, so the file sized by that request
+  already holds every line produced up to it. Shaped exactly like `crash_report`: one file, resumable
+  by offset
+- `book`: one EPUB from `/Books` (see [`book` download](#book-download))
 - `library`: the on-device book list with reading progress (see below)
 - `progress_result`: the per-entry outcome of the last `progress` upload (see below)
 - `settings`: the device's current settings, serialised fresh on each request at `offset: 0`
 - `about`: which firmware is running and whether an update is staged (see [`about`](#about))
 
 The other control ops are `set_time` (see [Device clock](#device-clock)), `delete_book` (see
-[`delete_book`](#delete_book)), `catalog_error` (the app declining a Store request it cannot answer) and `cancel`.
-`save_host` is accepted and does nothing (see [Pairing is saved immediately](#pairing-is-saved-immediately)).
+[`delete_book`](#delete_book)), `set_dark_mode` (see [`set_dark_mode`](#set_dark_mode)), `catalog_error` (the app
+declining a Store request it cannot answer) and `cancel`.
+`hello` and `pair` are described under [Authentication](#authentication).
+
+## Download frames and acknowledgement
+
+```json
+{"op":"start_get","kind":"library","offset":0,"chunk_size":490,"window":8}
+```
+
+`start_get` fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `kind` | string | Download kind, above. Required. |
+| `offset` | integer | Byte offset to start from. Default `0`. Must be a multiple of the chunk size in use unless it equals the document size; otherwise `unaligned download offset`. |
+| `chunk_size` | integer | Payload bytes per frame. Default `160`. Accepted from `20` up to `download_chunk_max` from the [`about`](#about) download (`490`); older firmware accepts at most `160`. Outside that range: `invalid download chunk size`. |
+| `window` | integer | Frames the reader may send past the last acknowledged one, `1`–`16`. Default `1`. Anything else, including a non-integer: `invalid window`. Older firmware ignores it and behaves as `1`. Ignored with `"transport":"l2cap"`, where credits pace the reader instead. |
+| `transport` | string | `l2cap` to receive the frames on the [L2CAP channel](#the-l2cap-channel) instead of `data-out`, or `gatt`. Absent means `gatt`. `l2cap` without an open channel fails with `no channel`; any other value fails with `unsupported transport`. With `l2cap`, `chunk_size` may be up to 4092 and is used as asked. |
+
+**Chunk size.** A `chunk_size` of `160` or less is used as asked. A larger one is shrunk to what one notification on
+the current link can carry, `ATT_MTU - 3 - 4`, but never below `160`; it is not refused. At the MTU of 517 the reader
+asks for, `490` is used as asked; at MTU 185, `178` is used. The chunk in use is reported as `chunk_size` in a
+`sending` status (notification or GATT read) whenever it fits beside `sent` without dropping any other field. A client
+that does not see it can rely on frame lengths: every frame but the last carries exactly one chunk.
+
+`490` is the default maximum because a frame costs `chunk + 11` bytes on the link (4-byte sequence, 3-byte ATT
+header, 4-byte L2CAP header): with the 251-byte LL data length the reader requests, 491 is the largest chunk that fits
+in two LL PDUs, where the 510-byte MTU ceiling needs three.
+
+**Frames.** Each frame is one notification on `data-out`: a little-endian `uint32` sequence number followed by the
+payload. The first sequence number is `offset / chunk_size`.
+
+**Acknowledgement.** `{"op":"get_ack","sequence":N}` is cumulative: it acknowledges every frame up to and including
+`N`. The reader sends up to `window` frames past the last acknowledged sequence and then waits. With `window: 1` that
+is one frame per `get_ack`, which is how older firmware always works. A client using a window acknowledges every
+`window`-th frame and always the final frame. `N` must name a frame that was sent and not yet acknowledged; otherwise
+the reader reports `unexpected download ack` (or `no download pending` when nothing is waiting for an ack).
+
+`state: "sent"` is published only after the final frame has been acknowledged. While sending, `status` carries `sent`
+and `size`, and `chunk_size` as described above.
+
+The reader also paces itself: it holds back frames while NimBLE's buffers run low, so a window is a maximum, not a
+promise that `window` frames arrive back to back. The client must not treat a pause shorter than its stall timeout as
+an error.
+
+## The L2CAP channel
+
+Books and firmware images can move on an **LE L2CAP connection-oriented channel** instead of on `data-in` /
+`data-out`. Everything else about a transfer is unchanged: the same `start_put` / `commit`, the same `start_get`, the
+same 4-byte sequence on every frame, the same SHA-256 and the same status documents. Only the pipe is different.
+
+**Why.** A GATT frame is an ATT write the phone issues one at a time, waiting for the stack's write callback before
+the next: at a 7.5 ms connection interval that ceiling is about 24 KB/s however large the frames are. A channel is a
+credit-windowed byte stream, so the phone writes into a socket and the link layer keeps the pipe full.
+
+| | |
+| --- | --- |
+| PSM | `0x0080` (128), fixed. Advertised as `l2cap.psm` in [`about`](#about) |
+| SDU size | 4096 bytes, advertised as `l2cap.mtu` |
+| Frame | one SDU is exactly one frame: a little-endian `uint32` sequence then up to 4092 payload bytes |
+| Feature flag | `l2cap_coc` in the [`about`](#about) `features` array |
+
+**Security.** The channel is admitted only when *all* of these hold, and is refused with **insufficient
+authentication** otherwise:
+
+- it is being opened on the connection the link is already bound to;
+- that connection is encrypted, authenticated (MITM) and bonded;
+- that connection's GATT session has already passed [`hello`](#hello).
+
+So the channel never widens what a peer can reach: it is opened after authentication and closed again the moment the
+session stops being authenticated — on disconnect, on a refused or reset `hello`, on **Forget**, and on any pairing
+change. A client must call Android's **secure** `createL2capChannel`; the insecure variant gets as far as the
+refusal and no further. See [security-v2.md](./security-v2.md).
+
+**Flow control.** The reader grants the peer enough credits for exactly one SDU and returns them only once the main
+loop has taken that SDU off the channel, so a blocking socket write on the phone blocks precisely when the reader is
+behind — there is no window to tune and no acknowledgement per frame. Uploads keep their `received` status acks, but
+because the credits already do the pacing, `ack_bytes` is only how often progress is reported and may be up to 256 KB.
+Downloads send no `get_ack` at all: the channel is reliable and ordered, so a frame the stack has taken is delivered,
+and `state: "sent"` follows the last frame rather than its acknowledgement.
+
+**Falling back.** A `start_put` or `start_get` naming `"transport":"l2cap"` without an open channel is refused with
+`no channel`, and the client is expected to send it again over GATT. A client that loses the channel *mid*-transfer
+should fail that transfer and retry it later rather than splicing the two transports together: the reader ignores
+`data-in` writes while a transfer is running on the channel, and vice versa.
+
+## Opening position
+
+A `book` upload may carry the position the reader should open it at, so a book sent with "resume at 89.5%" opens
+there the first time, not at 0%:
+
+```json
+{"op":"start_put","kind":"book","name":"Dune.epub","size":…,"sha256":…,
+ "position":{"timestamp":1725600000,"pct":0.895,"spine":41,"spine_n":58,"spine_frac":0.37}}
+```
+
+`position` takes the same fields as one [`progress`](#progress) entry, without `filename` (the book is `name`):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `timestamp` | integer | UTC epoch seconds the position was reached. Required, and inside the range `set_time` accepts. |
+| `location` | string | Optional. Hex-encoded saved position (see [Position encoding](#position-encoding)); a length the EPUB reader writes (8, 12 or 20 characters). |
+| `spine`, `spine_n` | integer | Optional, both or neither. Spine item index and the spine item count the sender measured; `0 <= spine < spine_n <= 65535`. |
+| `spine_frac` | number | Optional, with `spine`. Fraction `0`–`1` through that spine item. Default `0`. |
+| `pct` | number | Optional. Progress through the book, `0`–`1`, for the library screen. |
+
+At least one of `location` or `spine`/`spine_n` is required. It is checked at `start_put`: a `position` that is not an
+object, or has a missing or out-of-range field, a field of the wrong type, `spine_frac` without `spine`, or a
+malformed `location`, refuses the whole `start_put` with `error: "invalid position"`. An empty `location` string
+counts as absent.
+
+On `commit`, once the book is at its final path, the position is applied with the [conflict rule](#conflict-rule)
+**before** the Home shelf and library are told the book exists, so nothing can open it first. A new book has no saved
+position, so the position applies. A `replace` keeps the book's existing saved position, and the incoming one applies
+only if its `timestamp` is newer. The upload succeeds either way, and the committed status reports the outcome:
+
+```json
+{"state":"saved","kind":"book","received":1048576,"ack_bytes":4096,"size":1048576,"position_applied":true,…}
+```
+
+`position_applied` is present only when the `start_put` carried `position`. `false` means the position was not written
+(for example the device already had a newer save). The firmware log gives the result name. On `false` the app can
+send a `progress` batch as usual. It is dropped from a tight notification with the transfer counters, so read
+`status` if it is missing. Firmware that does not support this ignores `position` and never reports `position_applied`.
+It advertises support as `book_position` in the `features` list of the [`about`](#about) download.
 
 ## `delete_book`
 
@@ -167,13 +400,63 @@ wildcards. Like every other op it requires `hello` first.
   `book open`.
 - Other errors: `unsafe book filename`, `could not delete the book`.
 
+## `book` download
+
+```json
+{"op":"start_get","kind":"book","name":"Dune.epub","offset":0,"chunk_size":490,"window":8}
+```
+
+Sends `/Books/<name>` byte for byte through the ordinary frame/ack path, so `offset`, `chunk_size` and `window`
+behave as for every other download and an interrupted download resumes at an aligned `offset`. `status` reports
+`kind: "book"`, `size`, `sent`, and `name` once `state` is `sent`. Like every other op it requires `hello` first.
+
+- `name` follows the `delete_book` rule: a bare `.epub` file name, no folders.
+- It works while that book is open on screen; the file is only read.
+- A `delete_book` for the same book stops the download before deleting.
+- Errors: `unsafe book filename`, `not found`, plus the download errors every kind has.
+
+Support is advertised as `book_download` in the `features` list of the [`about`](#about) download, and `book` is in
+`download_kinds`.
+
+## `set_dark_mode`
+
+```json
+{"op":"set_dark_mode","dark":true}
+```
+
+Switches the reader between dark mode (inverted output) and normal output. Like every other op it requires `hello`
+first. It works with a book open.
+
+- `dark` is required and must be a JSON boolean; anything else fails with `error: "invalid dark_mode"`.
+- If the reader is already in the requested mode, nothing happens: no save, no repaint.
+- Otherwise the setting is saved and whatever is on screen, including an open book, is redrawn once with a clean full
+  refresh so no ghost of the old polarity remains.
+- Success does not change `state` and adds nothing to `status`. Read the result from `dark_mode` in the
+  [`about`](#about) download.
+
+Support is advertised as `dark_mode` in the `features` list of the [`about`](#about) download.
+
 ## `about`
 
 `{"op":"start_get","kind":"about"}` returns one small JSON object:
 
 ```json
 {"firmware_version":"20260913.1914","running_partition":"app1","update_staged":true,
- "install_at_sleep":true,"staged_version":"20260914.0800"}
+ "install_at_sleep":true,"staged_version":"20260914.0800","download_chunk_max":490,"dark_mode":false,
+ "device_name":"Bluecarrel","l2cap":{"psm":128,"mtu":4096},
+ "link":{"interval_ms":7.5,"latency":0,"timeout_ms":4000,"tx_octets":251,"rx_octets":251,"dl_reported":true,"phy":"2M",
+  "requested":{"min_ms":7.5,"max_ms":7.5,"result":"accepted"}},
+ "last_upload":{"kind":"firmware","bytes":4677152,"ms":135800,"frames":9430,"min_msys_free":9,"min_acl_free":6,
+  "max_queue":12,"sd_ms":3100,"sd_max_ms":40,"loop_ms":900,"max_gap_ms":180,"frames_per_s_max":70,
+  "frames_per_s_avg":68,"tick_gap_max_ms":45,"acks":197,"ack_notify_avg_ms":12,"ack_notify_max_ms":60,
+  "ack_queue_max_ms":20,"notify_failed":0,"ack_shed":0,"renders":5,"render_ms":1200,
+  "itvl_min_ms":7.5,"itvl_max_ms":15,"requested":{"min_ms":7.5,"max_ms":7.5,"result":"accepted"}},
+ "power":{"awake_s":1260,"cpu_full_ms":214000,"cpu_full_mhz":240,"cpu_low_ms":1043000,"cpu_low_mhz":80,
+  "loop_per_s_avg":21,"loop_per_s_max":98,"touch_reads":9200,"touch_reads_per_s_avg":6,"touch_reads_per_s_max":125,
+  "window_s":60,"panel_wait_ms":41000,"panel_waits":96},
+ "duty":{"interval_ms":900000,"window_ms":25000,"syncs_at_sleep":true},
+ "features":["book_position","download_window","dark_mode","book_uuid","book_download","pair_prompt",
+  "ble_duty_cycle"]}
 ```
 
 | Field | Type | Meaning |
@@ -183,69 +466,220 @@ wildcards. Like every other op it requires `hello` first.
 | `update_staged` | bool | `/firmware/firmware.bin` and its `.sha256` file are both on the card. |
 | `install_at_sleep` | bool | A staged image will be installed the next time the reader sleeps (the user chose Later, or auto-install is on). |
 | `staged_version` | string | Contents of `/firmware/firmware.bin.version`. Absent when there is no such file. |
+| `download_chunk_max` | integer | The largest `start_get` `chunk_size` this firmware accepts (`490`). Absent on older firmware, which accepts at most `160`. See [Download frames and acknowledgement](#download-frames-and-acknowledgement). |
+| `dark_mode` | bool | `true` while the reader draws inverted (dark mode). Set with [`set_dark_mode`](#set_dark_mode). Absent on older firmware. |
+| `device_name` | string | The name the reader advertises: its `deviceName` setting, or `Bluecarrel` when that is blank. Absent on older firmware. |
+| `l2cap` | object | The [L2CAP channel](#the-l2cap-channel): `psm` (128) and `mtu` (the 4096-byte SDU size). Present only when the channel's server is actually registered, so a client must not open a channel without it. Absent on older firmware. |
+| `link` | object | The connection as it is now; absent when no phone is connected. See [`link`](#link-and-last_upload). |
+| `last_upload` | object | Measurements of the last `book`, `bmp` or `firmware` upload since boot. Absent before one. See [`last_upload`](#link-and-last_upload). |
+| `power` | object | Where the awake time went since this wake. See [`power`](#power). Absent on older firmware. |
+| `duty` | object | The [Bluetooth duty cycle](#bluetooth-duty-cycle): `interval_ms` between sync windows while a book is open (five minutes), `window_ms` that each window stays open, and `syncs_at_sleep` (the reader opens one more window as it is put down). Absent on older firmware, which keeps the radio up the whole time. |
+| `features` | array of strings | Protocol features beyond the upload and download kinds. `book_position`: a `book` upload accepts `position` (see [Opening position](#opening-position)). `download_window`: `start_get` accepts `window` and `get_ack` is cumulative (see [Download frames and acknowledgement](#download-frames-and-acknowledgement)). `dark_mode`: the `set_dark_mode` op is supported and `dark_mode` is reported here. `book_uuid`: `start_put` for `book` and `book_meta` accept `calibre_uuid`, and `library` reports it. `book_download`: the `book` download kind (see [`book` download](#book-download)). `pair_prompt`: a closed-window `pair` asks on the reader (see [Pair prompt](#pair-prompt)). `ble_duty_cycle`: the reader parks its radio between sync windows while a book is open, and reports the schedule in `duty` (see [Bluetooth duty cycle](#bluetooth-duty-cycle)). `l2cap_coc`: `start_put` and `start_get` accept `"transport":"l2cap"` and the `l2cap` object above says where (see [The L2CAP channel](#the-l2cap-channel)). Absent on older firmware. |
 
 `about` is not listed in `download_kinds`.
 
+### `link` and `last_upload`
+
+Diagnostics for transfer speed. Both are measurements, not protocol: a client must not change what it sends because
+of them. Older firmware omits both objects.
+
+`link` is recorded on connect and on every connection update, PHY update and LL data length change. The reader also
+logs each change at INFO (`link connected: ...`, `link updated: ...`, `link phy: ...`, `link data length: ...`).
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `interval_ms` | number | Connection interval in ms (1.25 ms units, so `7.5`, `11.25`, `15` ...). |
+| `latency` | integer | Peripheral latency, in connection events. |
+| `timeout_ms` | integer | Supervision timeout in ms. |
+| `tx_octets`, `rx_octets` | integer | LL data length in force, reader to phone and phone to reader. |
+| `dl_reported` | bool | `false` until the controller reports an LE Data Length Change; `tx_octets`/`rx_octets` are then the 27-octet LL default. |
+| `phy` | string | `1M`, `2M` or `coded`; `tx/rx` (e.g. `2M/1M`) when the directions differ. |
+| `requested` | object | The reader's last connection parameter request: `min_ms`, `max_ms`, `result` and, for `refused` or `not_sent`, `status` (NimBLE host error code). Absent before the first request. |
+
+`result` is `pending` (no connection update event yet), `accepted` (an update completed inside the requested range),
+`other` (an update completed outside it: the phone chose its own interval), `refused` (the update event failed, e.g.
+a link layer collision with the phone's own update or an L2CAP rejection), `not_sent` (the host refused the request,
+e.g. another update still pending) or `no_answer` (no update event within 10 s).
+
+The reader asks for its own interval. Fast requests use latency 0 and a 4 s supervision timeout; idle requests use
+peripheral latency 4 and a 6 s timeout:
+
+- On connect: 7.5 ms.
+- When a bulk transfer is running (a `book`, `bmp` or `firmware` upload, or a `book` or `library` download) and the
+  interval is above 7.5 ms: 7.5 ms. If the phone refuses or picks another interval, the next attempt widens the maximum
+  to 11.25 ms, then 15 ms; a link layer collision repeats the same request. At most four attempts per transfer period.
+- 3 s after the last bulk transfer ends (10 s after connecting, after the link is encrypted, or after `hello`, when
+  none has run), if the interval is below 100 ms: 100-150 ms with latency 4, at most twice. This applies before the
+  link is encrypted too, so a phone that connects and never pairs does not hold 7.5 ms.
+- Never while a request is pending, and at least 2 s after the previous request.
+
+With latency 4 the reader may skip up to four connection events when it has nothing to send, so a write from the
+phone can wait up to about 750 ms at the idle interval. A client that wants a fast exchange should raise its own
+connection priority first; the next bulk transfer brings the reader's 7.5 ms request back.
+
+Each request and its outcome are logged at INFO (`link request <n> (<why>): ...`, `link request <n>: <result> ...`).
+
+### `power`
+
+Counters since this wake. Every wake from deep sleep is a chip reset, so they start at zero each time the reader
+wakes. Measurements, not protocol.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `awake_s` | integer | Seconds since this wake (or boot). |
+| `cpu_full_ms`, `cpu_full_mhz` | integer | Time at the full CPU clock and that clock (240 MHz on the X4 Pro). |
+| `cpu_low_ms`, `cpu_low_mhz` | integer | Time at the low clock (80 MHz on the X4 Pro): idle one second after the last input, and panel BUSY waits. |
+| `loop_per_s_avg`, `loop_per_s_max` | integer | Main loop passes per second: the mean and the busiest second over `window_s`. |
+| `touch_reads` | integer | Touch controller register reads since this wake (GT911; `0` on other controllers). |
+| `touch_reads_per_s_avg`, `touch_reads_per_s_max` | integer | The same per second, mean and busiest second over `window_s`. |
+| `window_s` | integer | Complete seconds the per-second figures cover, up to `60`. |
+| `panel_wait_ms`, `panel_waits` | integer | Time in display BUSY waits longer than 20 ms, counted from the 20 ms mark, and how many. The waveform runs during these waits, so this is a lower bound on the time the panel's power supply was on. |
+
+There is no field for how long the panel's power supply was on: the display driver keeps that state private
+(`_isScreenOn` in each panel driver) and the SDK has no accessor for it.
+
+`last_upload` covers one upload from `start_put` to `commit`. The reader logs the same numbers at INFO in two lines
+(`upload <kind>: ...` and `upload loop: ...`) when the commit starts.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `kind` | string | `book`, `bmp` or `firmware`. |
+| `transport` | string | `l2cap` or `gatt`: which transport carried the frames (see [The L2CAP channel](#the-l2cap-channel)). |
+| `bytes` | integer | Payload bytes received. |
+| `ms` | integer | `start_put` to `commit`. |
+| `frames` | integer | Data frames that arrived. |
+| `min_msys_free` | integer | Fewest free NimBLE msys blocks, sampled in the data write callback. |
+| `min_acl_free` | integer | Fewest free blocks in the host transport's controller-to-host ACL pool (`transport_pool_acl`). At `0` the transport stalls 10 ms per retry. Absent when the pool is not found. |
+| `max_queue` | integer | Deepest the reader's BLE event queue got (limit 192 events / 32 KB). |
+| `sd_ms` | integer | Main loop time writing the upload to the card: buffered writes plus the commit flush and close. |
+| `sd_max_ms` | integer | Longest single buffered write. |
+| `loop_ms` | integer | Main loop time handling data frames, excluding SD writes (sequence checks, SHA-256, copying). |
+| `max_gap_ms` | integer | Longest gap between two consecutive data frames arriving. |
+| `frames_per_s_max` | integer | Most data frames that arrived in one one-second bucket. |
+| `frames_per_s_avg` | integer | Frames per second from the first frame to the last. |
+| `tick_gap_max_ms` | integer | Longest gap between two main loop link ticks during the upload. |
+| `acks` | integer | Ack boundaries (every `ack_bytes`, and the last byte) whose status notification was sent. |
+| `ack_notify_avg_ms`, `ack_notify_max_ms` | integer | From the frame that crossed an ack boundary arriving to the status notification carrying `received` being handed to the stack. |
+| `ack_queue_max_ms` | integer | The part of that spent waiting in the event queue. |
+| `notify_failed` | integer | Ack notifications the stack did not take (no buffer, or not subscribed). |
+| `ack_shed` | integer | Ack notifications that went out without `received`. |
+| `itvl_min_ms`, `itvl_max_ms` | number | Shortest and longest connection interval in force at any point during the upload. |
+| `requested` | object | The reader's last connection parameter request when the upload finished, as in `link`. |
+| `renders` | integer | Screen renders completed during the upload. |
+| `render_ms` | integer | Their total duration. |
+
+## Bluetooth duty cycle
+
+Reading is the one thing the reader does for hours with nobody touching it, and an idle advertiser costs current for
+all of it. So **while a book is open** the reader parks its radio: the advertiser stops and any peer is disconnected.
+It comes back on the air for a `window_ms` sync window every `interval_ms`, and a window that a phone actually joins stays open until that phone stops talking, and for one more window as the reader is
+put to sleep, behind the sleep screen. A window closes early once a phone has authenticated and then gone quiet, so a
+sync that takes two seconds costs two seconds.
+
+**Outside a book** -- the home screen, the library, settings -- the link simply stays up, so browsing the library or
+pushing a book never waits for a window. The radio also stays up while the reader is charging, and while a pairing
+window or a pair prompt is on screen.
+
+What this means for a client:
+
+- **The reader says so before it goes dark.** The last status notification before a park carries `"parked":true` and
+  `"next_ms"` (milliseconds until the next window), the same way sleep is announced with `"sleeping":true`. A client
+  that sees it knows the reader is deliberately not listening and should stop trying until then. The notification can
+  be lost -- the peer is disconnected moments later -- so a client must also cope without it: `ble_duty_cycle` in
+  `features` means any disconnect while a book is open may be a park.
+- A reader that stops advertising has not gone away. Treat a disconnect while a book is open as "parked until the
+  next window", not as an error, and say so to the user rather than showing a failure.
+- **Reconnect on advertisement, not on a timer.** The client cannot know when a window opens, so it has to be
+  scanning (or holding an OS-level auto-connect) to catch one. A client that only connects when the user opens a
+  screen will miss most windows.
+- Work queued for the reader -- a deleted book, a pushed book, a firmware drop -- lands at the next window, up to
+  `interval_ms` later, or at the sleep window if that comes first. Nothing is lost, but it is not immediate.
+- `window_ms` is the whole budget including the connect and the handshake, so a client that needs several round trips
+  should do them back to back rather than idling between them.
+
+The reader's own `/power_log.csv` records a `sync` event per window, with whether a phone turned up and how long the
+window was held.
+
 ## Firmware updates
 
-A firmware push is now a **file drop**, not an interactive flow. The reader watches one folder:
+A firmware push is a **file drop**, not an interactive flow. The reader watches one folder:
 
 | Path | What it is |
 | --- | --- |
 | `/firmware/firmware.bin` | the ESP32 application image |
 | `/firmware/firmware.bin.sha256` | its SHA-256, as text |
-| `/firmware/firmware.bin.version` | optional: the `version` sent with `start_put`, as text; shown on the update screens |
+| `/firmware/firmware.bin.version` | its build stamp, `yyyyMMdd.HHmm`, as text. Required. |
+| `/firmware/firmware.bin.sig` | its signature, hex text. Required. |
 | `/firmware/.firmware.bin.part` | scratch: where a BLE upload accumulates before the rename |
 
-The companion file's **first whitespace-delimited token** is a 64-character hex SHA-256 of the image. That is exactly
-the first field of `sha256sum firmware.bin`, so the file a person writes by hand and the file the app writes are the
-same file. Case is not significant; a trailing newline is fine.
+The `.sha256` file's **first whitespace-delimited token** is a 64-character hex SHA-256 of the image, which is the first
+field of `sha256sum firmware.bin`. Case is not significant in `.sha256` or `.sig`; a trailing newline is fine.
 
-Two routes put files there, and they are the same route:
+### Signatures
 
-- **Over BLE.** `start_put` with `kind: "firmware"`, frames, `commit` — unchanged wire protocol. On commit the reader
-  validates the image (`firmware_flash::validateImageFile`: header magic, segment table, XOR checksum, SHA-256
-  trailer, chip id, board tag) and, if it passes, writes `/firmware/firmware.bin.sha256` itself from the digest it
-  just verified, plus `/firmware/firmware.bin.version` when `start_put` carried a usable `version`. The client does not
-  send the hash file. `status` reports `state: "saved"`; a bad image reports `state: "error"` with
-  `error: "invalid firmware: <REASON>"` while the client is still connected to hear it. Starting a `firmware` upload
-  first removes any previously staged image.
-- **Over USB.** Plug the reader into a computer, copy `firmware.bin` and `firmware.bin.sha256` onto the card, eject.
-  The `.version` file is optional.
+- Algorithm: ECDSA P-256 with SHA-256. The signature is DER, carried as lowercase hex.
+- Signed message, ASCII, no newline:
 
-The reader then checks the folder every 30 seconds (not during the first 20 seconds after boot), re-hashes the image
-off the card a few KB per main-loop tick, and only if the digest matches the companion file does it act:
+  ```text
+  X4FW1|{version}|{sha256 of the image, lowercase hex}
+  ```
+
+- Public key: `FIRMWARE_SIGNING_PUBKEY_DER` in `src/network/FirmwareSigningKey.h`.
+- `scripts/make_firmware_json.sh` produces the `.sig` and a `firmware.json` with a `signature` field.
+
+### Staging
+
+Two routes put files there:
+
+- **Over BLE.** `start_put` with `kind: "firmware"`, `version` and `signature`, then frames and `commit`. Starting a
+  `firmware` upload first removes any staged image and its companion files. On commit the reader validates the image
+  (`firmware_flash::validateImageFile`: header magic, segment table, XOR checksum, SHA-256 trailer, chip id, board tag)
+  and, if it passes, writes `.sha256` from the digest it just verified, plus `.version` and `.sig`. `status` reports
+  `state: "saved"`; a bad image reports `state: "error"` with `error: "invalid firmware: <REASON>"`. The signature is
+  checked by the watcher, not at commit.
+- **Over USB.** Plug the reader into a computer and copy `firmware.bin`, `firmware.bin.sha256`,
+  `firmware.bin.version` and `firmware.bin.sig` into `/firmware`, then eject.
+
+### Checks
+
+The reader checks the folder every 30 seconds (not during the first 20 seconds after boot) and re-hashes the image off
+the card a few KB per main-loop tick. The update is offered only when all of these hold, checked in this order:
+
+| Check | Settings shows when it fails |
+| --- | --- |
+| `.sha256` is usable and the image is at least 64 KB | *Invalid image* |
+| The image hashes to `.sha256` | *Hash mismatch* |
+| `.sig` is present | *Unsigned image* |
+| `.version` is `yyyyMMdd.HHmm` | *No version* |
+| The signature verifies over the message above | *Bad signature* |
+| `.version` is newer than the running build stamp | *Not newer* |
+
+A refused image is left on the card. With `.bin` or `.sha256` missing nothing is staged and Settings shows *Up to
+date*.
+
+### Install
 
 - **Default:** it shows **Firmware update found** over whatever screen is up, a book included, with **Update Now**,
-  **Later** and **Cancel**. The question does not dismiss; it stays until one is chosen, or until the user goes Home
-  from the Control Centre (the update then remains available from Settings).
-  - **Update Now** leaves the current screen (an open book saves its position), validates and flashes, then reboots.
+  **Later** and **Cancel**. The question stays until one is chosen, or until the user goes Home from the Control
+  Centre (the update then remains available from Settings).
+  - **Update Now** leaves the current screen (an open book saves its position), installs, then reboots.
   - **Later** installs at the next sleep: on the way into sleep the reader flashes, reboots, and goes straight back to
-    sleep, so the next wake is on the new firmware. The deferral is held in RAM; a restart forgets it and the prompt
-    comes back.
-  - **Cancel** does not delete anything. The image is not offered again until the file changes size or the device
-    restarts.
+    sleep. The deferral is bound to the approved image; restaging on the reader cancels it, and a restart forgets it.
+  - **Cancel** deletes nothing. The image is not offered again until the staged files change or the device restarts.
 - **Auto-install** (setting `autoInstallFirmware` on): no prompt. The image installs at the next sleep, as for Later.
+  A `settings` upload cannot change `autoInstallFirmware`; it is set on the device only.
 
-Both files (and `.version`) are deleted after a successful flash so the new firmware does not come up and offer to
-install itself again. An image whose digest does not match is ignored and left on the card.
+Immediately before writing flash the reader hashes the image again, requires the digest the user approved, and repeats
+every check above. It hashes the bytes as it writes them and switches the boot partition only if they match; otherwise
+the install fails with *Image changed*. All four files are deleted after a successful install.
 
 `install_at_sleep` and `update_staged` in the [`about`](#about) download report this state to the client.
 
-### The hash file verifies integrity, not authenticity
+### What is not covered
 
-**This is not a signature and it is not a security boundary.** Anyone who can write `firmware.bin` can write
-`firmware.bin.sha256` in the same breath. The digest proves the bytes on the card are the bytes whoever wrote the hash
-intended to put there — it catches a truncated copy, an interrupted BLE upload, a failing SD card — and it proves
-nothing whatsoever about who wrote them.
-
-That is an accepted trade for a personal device: the SD card is already writable by anyone holding it, and USB access
-to the reader is already total control, so a signature here would be guarding a door in an open field. It is written
-down because it should be a decision on the record rather than a guarantee somebody infers from the word "hash".
-
-What actually protects the device from a bad image is unchanged and was never the hash: `validateImageFile()` runs
-when a BLE upload is committed and again at flash time, because the SD card is removable and that gap is real. Unless
-auto-install is on, the user also chooses on the device itself.
+**Settings > System > SD Card Firmware Update** and firmware recovery mode (Down + Power held at boot on the X4 Pro)
+flash any valid image the user picks on the device, signed or not. Flashing over USB with `esptool` always works; there
+is no secure boot.
 
 The Store also runs **the other way round** — the device asks, the app answers — over the `status` notify
 channel. See [The Store](#the-store-requests-over-the-notify-channel).
@@ -276,6 +710,8 @@ The payload is a JSON array, one object per book:
 | `percent` | number | Progress through the whole book, `0`–`1`, rounded to four decimals. `0` for a book that was never opened. **Display only** — never sync on this. Always present. |
 | `location` | string | The saved position, exactly as the device stores it, hex-encoded. Absent for a book that was never opened. This is the field to sync on. |
 | `timestamp` | number | UTC epoch seconds at which `location` was saved. **Absent means unknown**, not `0`. |
+| `calibre_uuid` | string | The Calibre book UUID. From the book's sidecar (`calibre_uuid` on a `book` or `book_meta` upload) when it has one; otherwise from the EPUB's OPF identifier, only if the reader already indexed the book with this firmware (see below). Absent when unknown. |
+| `fromApp` | bool | The book has a metadata sidecar, i.e. it arrived from the app. |
 | `lastRead` | number | **Never emitted by this firmware.** Use `timestamp`. See below. |
 
 Notes on the fields:
@@ -301,6 +737,11 @@ Notes on the fields:
   any client has set one (see [Device clock](#device-clock)). It is omitted for a book whose position predates this
   firmware, for one whose sidecar was lost, and on a board with no RTC. Absent means unknown, and unknown loses every
   conflict.
+- `calibre_uuid` from the OPF: when the reader indexes an EPUB (the first time it is opened, or after its cache was
+  cleared) and the OPF has a `dc:identifier` with `opf:scheme="calibre"`, `id="calibre_id"` or `id="uuid_id"`
+  (in that order of preference) whose value is a UUID (a `urn:uuid:` or `calibre:` prefix is dropped; 32 hex digits,
+  hyphens optional), it is saved as `calibre_uuid.txt` in the book's cache directory. The listing reads that file; it
+  never opens a book to find one. Books indexed by older firmware have no such file until they are indexed again.
 - `lastRead` is specified as optional and this firmware still never emits it. It asked a vaguer question ("when was
   this book last read") than the sync path needs; `timestamp` answers the precise one and is what clients should use.
 
@@ -411,10 +852,10 @@ The payload is a JSON array, one object per book:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `filename` | string | Path relative to `/Books`, exactly as `library` reported it. Required. |
-| `location` | string | Hex-encoded saved position (see [Position encoding](#position-encoding)). Required. |
+| `location` | string | Hex-encoded saved position (see [Position encoding](#position-encoding)). Optional when `spine`/`spine_n`/`spine_frac` or `pct` is supplied for a remote forward jump. |
 | `timestamp` | number | UTC epoch seconds at which the app believes that position was reached. Required. |
-| `pct` | number | Optional. Progress through the book, `0`–`1`, stored beside the position so the library screen can show it without opening the book. Absent leaves the stored value alone. |
-| `spine`, `spine_n`, `spine_frac` | number | Optional, all or none. A position from another reading system: spine item index, the spine item count the sender measured, and a fraction `0`–`1` through that item. The reader checks `spine_n` against its own copy when it opens the book and ignores the jump if they differ. |
+| `pct` | number | Optional. Progress through the book, `0`–`1`, used to enforce forward-only ordering and stored beside the position so the library screen can show it without opening the book. Absent leaves the stored value alone. |
+| `spine`, `spine_n`, `spine_frac` | number | Optional, all or none. A position from another reading system: spine item index, the spine item count the sender measured, and a fraction `0`–`1` through that item. The reader checks `spine_n` against its own copy when it opens the book and falls back to `pct` if they differ. |
 
 Nothing is written until the whole batch is on the card and its SHA-256 matches, so a transfer cut short cannot
 half-apply.
@@ -422,10 +863,17 @@ half-apply.
 ### Conflict rule
 
 An entry is applied **only if `timestamp` is strictly newer than the timestamp stored beside the device's own saved
-position for that book.** Otherwise it is skipped and reported `skipped_older`.
+position for that book AND the incoming position is strictly ahead of the device's current progress (forward-only).**
+Otherwise it is skipped and reported `skipped_older`.
 
 - Both sides normally have a real timestamp: the device stamps its own saves from a clock that is running from first
   boot (see [Device clock](#device-clock)), so "two dates, compared" is the ordinary case.
+- **Forward-only:** when `pct` is supplied and is not strictly greater than the device's stored progress (or an EPUB
+  `spine` index is behind local `progress.bin`), the entry is skipped as `skipped_older` even with a newer `timestamp`.
+- **On-device confirmation:** remote jumps without a native `location` (carrying `spine`/`spine_n`/`spine_frac` and/or
+  `pct`) are staged in `syncjump.bin` without overwriting local `progress.bin` or `progress.time`. When the user opens
+  the book, the reader verifies the target is strictly ahead of the live position and prompts *"Jump ahead to X.X%?"*
+  (**Jump forward** / **Stay here**), clearing `syncjump.bin` after the choice and never moving backwards.
 - A device timestamp that is **unknown counts as the oldest possible**, so any valid incoming timestamp wins. Unknown
   now means only: the position was saved by firmware older than this feature, its sidecar was lost or torn, or the
   board has no RTC.
@@ -440,8 +888,8 @@ is the ordinary case. Every entry gets one of:
 
 | Result | Meaning |
 | --- | --- |
-| `applied` | Written, and stamped with the incoming `timestamp`. |
-| `skipped_older` | The device's own save is at least as new. |
+| `applied` | Written (or staged in `syncjump.bin` for on-device forward-jump confirmation). |
+| `skipped_older` | The device's own save is at least as new or already at/ahead of the incoming position. |
 | `not_found` | No such file under `/Books`. |
 | `unsupported` | A file extension the reader cannot open, so it has no position format. |
 | `invalid` | Malformed `filename`, `location` or `timestamp`, or a `location` length the book's reader does not write. |
@@ -534,7 +982,7 @@ So the `status` characteristic — already `notify`, already subscribed to by th
 channel**. When the reader wants something it puts a `pending` object in the status document and notifies:
 
 ```json
-{"state":"connected","protocol_version":1,"store_supported":true,
+{"state":"connected","protocol_version":2,"store_supported":true,
  "pending":{"req":7,"op":"catalog_page","offset":12,"limit":6,
             "thumb_w":72,"thumb_h":108,"desc_max":160,"timeout_ms":20000}}
 ```
@@ -558,10 +1006,13 @@ fits. It never truncates: a client always receives parseable JSON.
 | Dropped | Fields |
 | --- | --- |
 | first | `protocol_version`, `store_supported`, `clock_supported`, `device_time` |
-| then | `has_trusted_host`, `trusted_host`, `paired`, `name`, `path`, `book` |
+| then | `has_trusted_host`, `trusted_host`, `reader_proof`, `paired`, `name`, `path`, `book` |
 | then | `pending` keeps only `req`, `op` and the `id`/`offset` an answer must quote back |
-| then | the transfer counters (`kind`, `received`, `sent`, `size`, `ack_bytes`, `resumable`, `entries`, `applied`) and the `error` / `auth_error` text |
-| never | `state`, the heartbeat fields `lib_n`, `lib_h`, `pct`, `open`, `sleeping`, and `pending` |
+| then | the transfer counters (`kind`, `received`, `sent`, `size`, `chunk_size`, `ack_bytes`, `resumable`, `entries`, `applied`, `position_applied`) and the `error` / `auth_error` text |
+
+`chunk_size` is added to a `sending` status only when it fits the document that was chosen without dropping
+anything more, so it never costs another field.
+| never | `state`, the heartbeat fields `lib_n`, `lib_h`, `pct`, `open`, `sleeping`, `parked`, `next_ms`, and `pending` |
 
 If even the floor does not fit, no notification is sent; the GATT read still carries the session.
 
@@ -573,9 +1024,8 @@ The GATT read is bounded too, at 512 bytes. To fit it drops, in order, `firmware
 `resume_supported`, then `upload_kinds` / `download_kinds`, then `clock_supported` / `device_time`. It never drops
 identity, `device_nonce` or `auth_error`.
 
-`has_trusted_host` was promoted out of that read-only set on purpose. It is the field that separates "you were never
-saved here, pair with the code" from "your credential is wrong", and a client that only listens to the doorbell needs
-it at exactly the moment its trusted hello was refused.
+These rules apply after authentication. Before it, `status` carries only the fields in
+[Status before authentication](#status-before-authentication).
 
 In practice, at 180 bytes, a `pending` request is notified with its geometry intact and a transfer is
 notified with its byte counters intact — the two things a live session cannot work without, since
@@ -632,7 +1082,7 @@ currently on screen, and those are deleted when the screen closes or the link dr
 
 | Situation | Screen |
 | --- | --- |
-| No app connected, or connected but not yet through `hello` | *The Store needs your phone*, with one action that leads to pairing (no code or QR on this screen) |
+| No app connected, or connected but not yet through `hello` | *The Store needs your phone*, with one action that leads to pairing |
 | Request outstanding | *Asking your phone* / *Fetching from Calibre*, Back cancels |
 | Deadline passed, or `catalog_error` | *The phone did not answer* + reason, Select retries, Back leaves |
 | Link dropped mid-browse | Everything on screen is discarded and it returns to *The Store needs your phone* |
@@ -813,12 +1263,12 @@ Status JSON includes capability fields so clients can hide unsupported controls:
 
 ```json
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "firmware_name": "CrossPoint Reader",
   "firmware_ota_supported": true,
   "resume_supported": true,
   "upload_kinds": ["book", "bmp", "firmware", "progress", "catalog_page", "catalog_detail", "settings", "book_meta"],
-  "download_kinds": ["crash_report", "library", "progress_result", "settings"],
+  "download_kinds": ["about", "book", "crash_report", "library", "power_log", "progress_result", "settings"],
   "store_supported": true,
   "clock_supported": true,
   "device_time": 1725600000
@@ -828,8 +1278,12 @@ Status JSON includes capability fields so clients can hide unsupported controls:
 `device_time` is present only when the device knows the time; see [Device clock](#device-clock).
 `store_supported` says this firmware speaks the Store request protocol. There is no `"mode"` field: the link is not a
 screen and has no mode. `firmware_ota_supported` means "this reader accepts the `firmware` upload kind"; what it does
-with it is the file drop described above. `download_kinds` does not list `about`, which is still supported. The
+with it is the file drop described above. The
 firmware version is in the [`about`](#about) download, not in `status`.
+
+Features that are not a kind, such as `book_position` or `pair_prompt`, are listed in the `features` array of the
+[`about`](#about) download, not in `status`. After `hello` the `status` read usually exceeds 512 bytes and drops
+`upload_kinds` / `download_kinds`, so do not treat their absence as "unsupported".
 
 The states `confirming`, `updating`, `restarting`, `save_host_prompt` and `forget_host_prompt` do not exist; the
 firmware prompt is shown by the reader on its own, not by the link.
@@ -840,8 +1294,8 @@ subscribing and merge notifications over what it gave you; see
 
 ## Heartbeat fields
 
-These fields are in both the GATT read and every notification, and are never dropped to fit (except `book`, which is
-dropped with the identity fields):
+After authentication these fields are in both the GATT read and every notification, and are never dropped to fit
+(except `book`, which is dropped with the identity fields):
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -851,8 +1305,13 @@ dropped with the identity fields):
 | `pct` | number | Progress through that book, `0`–`1`, from its saved position. Absent when unknown. |
 | `open` | bool | `true` while a book is open on screen. Absent otherwise. |
 | `sleeping` | bool | `true` in the notification sent just before the reader goes into deep sleep. The link then drops. Absent otherwise. |
+| `parked` | bool | `true` in the notification sent just before the reader parks its radio between duty-cycle sync windows. The link then drops, and the reader stops advertising until the next window. Absent otherwise. See [Bluetooth duty cycle](#bluetooth-duty-cycle). |
+| `next_ms` | integer | Milliseconds until the next sync window. Present only beside `parked`. |
 
-When they are sent: every 60 seconds while a phone is connected, when a book opens or closes, when an EPUB position is
-saved, and once on the way into sleep.
+When they are sent: every 60 seconds while a phone is connected, when a book opens or closes, and once on the way into
+sleep. A saved EPUB position (a page turn) is sent at most once every 10 seconds: the first change after a quiet
+10 seconds goes out at once, later ones wait for the 10 seconds to pass, and whichever goes out carries the latest
+saved position. A change still waiting is sent with the book-close and sleep notifications, so the last position is
+never held back.
 
 Clients should still handle `state: "error"` for rejected operations.

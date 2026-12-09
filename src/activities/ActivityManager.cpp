@@ -11,6 +11,7 @@
 
 #include "CrossPointSettings.h"
 #include "components/themes/BaseTheme.h"
+#include "reader/ReaderUtils.h"
 #include "boot_sleep/BootActivity.h"
 #include "boot_sleep/SleepActivity.h"
 #include "home/CrashActivity.h"
@@ -70,12 +71,20 @@ void ActivityManager::renderTaskLoop() {
     // only an activity whose render actually paints it (via drawButtonHints)
     // exposes a Back hit rect to the loop task.
     BaseTheme::setTouchBackButtonVisible(false);
-    if (currentActivity) {
+    // A notification queued before (or during) the final frame must not repaint
+    // over it -- see stopRenderingAndPaint. Still drains the notification and
+    // still releases any waiter below.
+    if (currentActivity && !renderingStopped.load(std::memory_order_acquire)) {
       HalPowerManager::Lock powerLock;  // Ensure we don't go into low-power mode while rendering
       // Night mode is a global output polarity applied to every activity.
-      // The sleep screen forces normal polarity itself (SleepActivity).
+      // SleepActivity paints from onEnter and manages this itself: it keeps the
+      // standing polarity for the "entering sleep" popup and clears it only for
+      // the final sleep-screen paint.
       display.setInverted(SETTINGS.screenInverted != 0);
+      const unsigned long renderStartMs = millis();
       currentActivity->render(std::move(lock));
+      renderMillis.fetch_add(static_cast<uint32_t>(millis() - renderStartMs), std::memory_order_relaxed);
+      completedRenders.fetch_add(1, std::memory_order_relaxed);
     }
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
     TaskHandle_t waiter = nullptr;
@@ -160,10 +169,20 @@ void ActivityManager::loop() {
       int tx = 0;
       int ty = 0;
       const int width = renderer.getScreenWidth();
-      // The band's own height rather than a hard-coded 44, so the target is
-      // exactly the strip the user can see.
-      controlCenterTap = mappedInput.wasScreenTapped(tx, ty) && ty < BaseTheme::readerTopBarHeight() &&
-                         tx >= width / 3 && tx < (width * 2) / 3;
+      if (mappedInput.wasScreenTapped(tx, ty)) {
+        // In a book the target is the 4x4 grid's top two centre cells, the
+        // mirror of the reader menu at the foot of the page: everything else
+        // on the page turns pages (ReaderUtils::detectTouchPageTurn), so a
+        // strip only as tall as the status bar would be a sliver inside a
+        // page-turn zone.
+        controlCenterTap = currentActivity->name == "EpubReader"
+                               ? ReaderUtils::isReaderGridCentreCell(renderer, tx, ty, /*bottomRow=*/false)
+                               // Elsewhere: the band's own height rather than a hard-coded 44, so the
+                               // target is exactly the strip the user can see, and the left and right
+                               // thirds stay free for a screen's own chrome.
+                               : (ty < BaseTheme::readerTopBarHeight() && tx >= width / 3 &&
+                                  tx < (width * 2) / 3);
+      }
     }
     if (currentActivity->name != "FrontlightPanel" && controlCenterTap) {
       pushActivity(std::make_unique<FrontlightPanelActivity>(renderer, mappedInput));
@@ -514,6 +533,16 @@ void ActivityManager::requestUpdateAndWait() {
   xTaskNotify(renderTaskHandle, 1, eIncrement);
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 }
+
+void ActivityManager::stopRenderingAndPaint(void (*paint)()) {
+  // Order is the whole point: the latch closes first, so a render that has not
+  // started yet never starts, and the lock then waits out the one that has.
+  renderingStopped.store(true, std::memory_order_release);
+  RenderLock lock;
+  if (paint) paint();
+}
+
+void ActivityManager::resumeRendering() { renderingStopped.store(false, std::memory_order_release); }
 
 // RenderLock
 

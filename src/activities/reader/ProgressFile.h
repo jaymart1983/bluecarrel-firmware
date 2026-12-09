@@ -76,29 +76,48 @@ constexpr size_t SIDECAR_BYTES = 11;
 // in favour of the percentage the sender also supplied.
 constexpr const char* JUMP_NAME = "/syncjump.bin";
 constexpr uint8_t JUMP_MAGIC[4] = {'C', 'P', 'S', 'J'};  // CrossPoint Sync Jump
-constexpr uint8_t JUMP_VERSION = 1;
-constexpr size_t JUMP_BYTES = 13;  // magic(4) + version(1) + spine(2) + frac(4) + count(2)
+constexpr uint8_t JUMP_VERSION_V1 = 1;
+constexpr uint8_t JUMP_VERSION = 2;
+constexpr size_t JUMP_BYTES_V1 = 13;  // magic(4) + ver(1) + spine(2) + frac(4) + count(2)
+constexpr size_t JUMP_BYTES = 19;     // v1 + percentBp(2) + timestamp(4)
+
+struct SyncJumpRecord {
+  uint16_t spineIndex = 0;
+  float fraction = 0.0f;
+  uint16_t spineCount = 0;  // 0 when only percentBp is available
+  uint16_t percentBp = 0;   // 0..10000 basis points, 0 when unknown
+  uint32_t timestamp = 0;   // UTC epoch seconds, 0 when unknown
+};
 
 inline bool writeSyncJump(const std::string& cachePath, const uint16_t spineIndex, const float fraction,
-                          const uint16_t spineCount) {
-  if (spineCount == 0) return false;
-  if (spineIndex >= spineCount) return false;
-  if (!(fraction >= 0.0f) || fraction > 1.0f) return false;  // also rejects NaN
+                          const uint16_t spineCount, const uint16_t percentBp = 0, const uint32_t timestamp = 0) {
+  const bool hasSpine = spineCount > 0 && spineIndex < spineCount && (fraction >= 0.0f) && fraction <= 1.0f;
+  const uint16_t bp = percentBp > 10000 ? 10000 : percentBp;
+  if (!hasSpine && bp == 0) return false;
+  const uint16_t storedSpine = hasSpine ? spineIndex : 0;
+  const uint16_t storedCount = hasSpine ? spineCount : 0;
+  const float storedFrac = hasSpine ? fraction : 0.0f;
   uint32_t fracBits = 0;
-  memcpy(&fracBits, &fraction, sizeof(fracBits));
+  memcpy(&fracBits, &storedFrac, sizeof(fracBits));
   const uint8_t record[JUMP_BYTES] = {JUMP_MAGIC[0],
                                       JUMP_MAGIC[1],
                                       JUMP_MAGIC[2],
                                       JUMP_MAGIC[3],
                                       JUMP_VERSION,
-                                      static_cast<uint8_t>(spineIndex & 0xFF),
-                                      static_cast<uint8_t>((spineIndex >> 8) & 0xFF),
+                                      static_cast<uint8_t>(storedSpine & 0xFF),
+                                      static_cast<uint8_t>((storedSpine >> 8) & 0xFF),
                                       static_cast<uint8_t>(fracBits & 0xFF),
                                       static_cast<uint8_t>((fracBits >> 8) & 0xFF),
                                       static_cast<uint8_t>((fracBits >> 16) & 0xFF),
                                       static_cast<uint8_t>((fracBits >> 24) & 0xFF),
-                                      static_cast<uint8_t>(spineCount & 0xFF),
-                                      static_cast<uint8_t>((spineCount >> 8) & 0xFF)};
+                                      static_cast<uint8_t>(storedCount & 0xFF),
+                                      static_cast<uint8_t>((storedCount >> 8) & 0xFF),
+                                      static_cast<uint8_t>(bp & 0xFF),
+                                      static_cast<uint8_t>((bp >> 8) & 0xFF),
+                                      static_cast<uint8_t>(timestamp & 0xFF),
+                                      static_cast<uint8_t>((timestamp >> 8) & 0xFF),
+                                      static_cast<uint8_t>((timestamp >> 16) & 0xFF),
+                                      static_cast<uint8_t>((timestamp >> 24) & 0xFF)};
   const std::string path = cachePath + JUMP_NAME;
   HalFile f;
   if (!Storage.openFileForWrite("PRG", path, f)) {
@@ -115,26 +134,49 @@ inline bool writeSyncJump(const std::string& cachePath, const uint16_t spineInde
   return true;
 }
 
-/// Reads a pending jump. False when there is none, or it is unreadable.
-inline bool readSyncJump(const std::string& cachePath, uint16_t& spineIndex, float& fraction,
-                         uint16_t& spineCount) {
+/// Reads a pending jump (v1 or v2). False when there is none, or it is unreadable.
+inline bool readSyncJump(const std::string& cachePath, SyncJumpRecord& out) {
+  out = {};
   HalFile f;
   if (!Storage.openFileForRead("PRG", cachePath + JUMP_NAME, f)) return false;
   uint8_t buf[JUMP_BYTES] = {};
   const int read = f.read(buf, sizeof(buf));
   f.close();
-  if (read != static_cast<int>(JUMP_BYTES)) return false;
+  if (read < static_cast<int>(JUMP_BYTES_V1)) return false;
   for (size_t i = 0; i < sizeof(JUMP_MAGIC); i++) {
     if (buf[i] != JUMP_MAGIC[i]) return false;
   }
-  if (buf[4] != JUMP_VERSION) return false;
-  spineIndex = static_cast<uint16_t>(buf[5] | (buf[6] << 8));
+  const uint8_t ver = buf[4];
+  if (ver != JUMP_VERSION_V1 && ver != JUMP_VERSION) return false;
+  out.spineIndex = static_cast<uint16_t>(buf[5] | (buf[6] << 8));
   const uint32_t fracBits = static_cast<uint32_t>(buf[7]) | (static_cast<uint32_t>(buf[8]) << 8) |
                             (static_cast<uint32_t>(buf[9]) << 16) | (static_cast<uint32_t>(buf[10]) << 24);
-  memcpy(&fraction, &fracBits, sizeof(fraction));
-  spineCount = static_cast<uint16_t>(buf[11] | (buf[12] << 8));
-  if (!(fraction >= 0.0f) || fraction > 1.0f) return false;
-  return spineCount > 0 && spineIndex < spineCount;
+  memcpy(&out.fraction, &fracBits, sizeof(out.fraction));
+  out.spineCount = static_cast<uint16_t>(buf[11] | (buf[12] << 8));
+  if (ver == JUMP_VERSION && read >= static_cast<int>(JUMP_BYTES)) {
+    const uint16_t bp = static_cast<uint16_t>(buf[13] | (buf[14] << 8));
+    if (bp <= 10000) out.percentBp = bp;
+    out.timestamp = static_cast<uint32_t>(buf[15]) | (static_cast<uint32_t>(buf[16]) << 8) |
+                    (static_cast<uint32_t>(buf[17]) << 16) | (static_cast<uint32_t>(buf[18]) << 24);
+  }
+  const bool hasSpine =
+      out.spineCount > 0 && out.spineIndex < out.spineCount && (out.fraction >= 0.0f) && out.fraction <= 1.0f;
+  if (!hasSpine) {
+    out.spineIndex = 0;
+    out.fraction = 0.0f;
+    out.spineCount = 0;
+  }
+  return hasSpine || out.percentBp > 0;
+}
+
+inline bool readSyncJump(const std::string& cachePath, uint16_t& spineIndex, float& fraction,
+                         uint16_t& spineCount) {
+  SyncJumpRecord rec;
+  if (!readSyncJump(cachePath, rec) || rec.spineCount == 0) return false;
+  spineIndex = rec.spineIndex;
+  fraction = rec.fraction;
+  spineCount = rec.spineCount;
+  return true;
 }
 
 /// Consumed exactly once. The jump describes where another device HAD got to,

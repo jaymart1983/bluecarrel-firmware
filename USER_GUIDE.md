@@ -1,8 +1,10 @@
-# CrossPoint User Guide
+# Bluecarrel Firmware User Guide
 
-Welcome to the **CrossPoint** firmware. This guide outlines the hardware controls, navigation, and reading features of the device.
+Welcome to the **Bluecarrel** firmware. This guide outlines the hardware controls, navigation, and reading features of the device.
 
-- [CrossPoint User Guide](#crosspoint-user-guide)
+Bluecarrel is based on [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader), and much of this guide comes from the CrossPoint User Guide. Where it says "CrossPoint", it describes the reader software Bluecarrel is built on.
+
+- [Bluecarrel Firmware User Guide](#bluecarrel-firmware-user-guide)
   - [1. Hardware Overview](#1-hardware-overview)
     - [Button Layout](#button-layout)
     - [Taking a Screenshot](#taking-a-screenshot)
@@ -78,9 +80,9 @@ Alternatively, while reading a book, press the **Confirm** button to open the re
 
 The X4 Pro has a built-in frontlight with adjustable brightness and warmth. It is controlled from a swipe panel rather than the Settings menu:
 
-* **Open the Control Centre:** Tap the **top centre** of the screen (the status-bar strip) on Home, Browse Files, Settings or while reading, or **tap the Power button** from any screen. Tap Power again to close it. Drag the brightness and warmth sliders to adjust the light, or tap the sun icon to turn it on or off. The panel also has tiles for **Night Mode**, **Refresh Screen**, **Touch**, **Sleep**, **Settings** and **Home** (plus **USB Drive** while a cable is attached). Boards other than the X4 Pro also get a Reading Orientation tile.
+* **Open the Control Centre:** Tap the **top centre** of the screen (the status-bar strip) on Home, Browse Files, Settings or while reading, or **tap the Power button** from any screen. Tap Power again to close it. Drag the brightness and warmth sliders to adjust the light, or tap the sun icon to turn it on or off. The panel also has tiles for **Dark Mode** (it reads **Light Mode** while dark mode is on), **Refresh Screen**, **Touch**, **Sleep**, **Settings** and **Home** (plus **USB Drive** while a cable is attached). Boards other than the X4 Pro also get a Reading Orientation tile.
 * **Refresh Screen tile:** clears ghosting with one full-screen refresh. Holding the **Home** tile does the same thing instead of going Home.
-* **Settings tile (X4 Pro):** opens the device Settings page, which has two sections: **Bluetooth** (pairing) and **Firmware** (running version and any waiting update). Other settings are changed from the X4 Pro Sync app, or from **Home > More > Settings**.
+* **Settings tile (X4 Pro):** opens the device Settings page: a **Device name** row and two sections, **Bluetooth** (pairing) and **Firmware** (running version and any waiting update). Other settings are changed from the Bluecarrel app, or from **Home > More > Settings**.
 * **Quick toggle:** The **sun button** beside the brightness slider turns the light on or off in one tap, and so does a **double tap of the Power button** from anywhere. (There is no separate Frontlight tile — it was the same switch twice.)
 
 > [!NOTE]
@@ -205,15 +207,16 @@ The Recent Books screen lists the most recently opened books in a chronological 
 ### 3.5 File Transfer Screen
 
 > [!IMPORTANT]
-> **The X4 Pro build has no Wi-Fi, and no File Transfer screen at all.** Nothing
-> on that build needs starting: Bluetooth is on whenever the device is awake, and
-> plugging in a USB cable mounts the SD card by itself. Everything in the rest of
-> this section — the web server, WebDAV, the web settings page, Calibre Wireless,
-> OPDS catalogues, KOReader sync and firmware updates over Wi-Fi — is absent from
-> that build, not hidden. See **[3.5.2 Bluetooth](#352-bluetooth)**,
-> **[3.5.3 USB Drive](#353-usb-drive)** and
-> **[3.5.4 Firmware updates from the SD card](#354-firmware-updates-from-the-sd-card)**,
-> which apply to every build.
+> **The X4 Pro build has no Wi-Fi, and no File Transfer screen at all.** Bluetooth
+> is on whenever the device is awake, and USB Drive is opened on demand from the
+> Control Centre (**USB Drive** tile) while a cable is attached so normal USB
+> charging and `esptool` serial flashing are never interrupted. Everything in the
+> rest of this section — the web server, WebDAV, the web settings page, Calibre
+> Wireless, OPDS catalogues, direct KOReader sync and firmware updates over
+> Wi-Fi — is absent from that build, not hidden. See
+> **[3.5.2 Bluetooth](#352-bluetooth)**, **[3.5.3 USB Drive](#353-usb-drive)**
+> and **[3.5.4 Firmware updates from the SD card](#354-firmware-updates-from-the-sd-card)**,
+> which apply to the X4 Pro build.
 
 The File Transfer screen allows you to upload and manage files on the device. When you enter the screen, choose **Join a Network**, **Calibre Wireless**, or **Create Hotspot**. The reader then starts the web server for the selected mode.
 
@@ -278,36 +281,48 @@ Bluetooth is **always on while the reader is awake**. It stops when the device s
 There is nothing to start and no screen to keep open — the companion app can reach the reader while you are reading a
 book, sitting on the home screen, or anywhere else.
 
-The X4 Pro build needs the **X4 Pro Sync** Android app for books, reading-position sync, settings and firmware
+The X4 Pro build needs the **Bluecarrel** Android app for books, reading-position sync, settings and firmware
 updates.
 
 Pairing happens on the Bluetooth section of the Settings page. On the X4 Pro, open the Control Centre and tap
 **Settings**. (The same page is **Settings > System > Bluetooth**.)
 
-- **Not paired yet:** the page shows a six-digit code. Type it into the app. The reader remembers the phone as soon as
-  the code is accepted.
-- **Already paired:** the code is hidden. The page shows **Paired with** and the phone's name (as the app reports it),
-  whether it is connected, and a **Forget** button.
+To name the reader, tap **Device name** at the top of that page (up to 16 plain letters, digits or punctuation); the app's reader list shows it, and the app's **Reader settings** can change it too.
 
-If the app reports that the reader does not recognise it, tap **Forget** on the reader; the code appears again and you
-can pair afresh.
+To pair:
 
-The reader remembers **one** phone at a time. Pairing a second replaces the first.
+1. Open the Settings page on the reader. While no phone is paired it reads **Pair your phone**.
+2. In the Bluecarrel app, start pairing and choose the reader.
+3. The reader shows a six-digit passkey under **Type this passkey on your phone**. Type it into the pairing dialog on
+   your phone.
+
+Pairing works only while the Settings page is open. Leaving the page closes it.
+
+Once paired, the page shows **Paired with** and the phone's name, whether it is connected, and two buttons:
+
+- **Pair new phone:** opens pairing for a different phone. When the new phone pairs, the old one is removed.
+- **Forget:** removes the phone from the reader.
+
+After three wrong passkeys the page shows **Pairing locked, try again in 60 s** (counting down).
+
+To pair a phone again after **Forget**, or after another phone replaced it, first remove the reader from the phone's
+Bluetooth settings, then pair as above.
+
+The reader remembers **one** phone at a time. The link is encrypted, and the app and reader check each other on every
+connection.
 
 ### 3.5.3 USB Drive
 
-Plug the reader into a computer while it is awake and it mounts the SD card as a USB drive on its own. There is no
-menu to find. Eject the drive on your computer, or unplug the cable, and the reader restarts back to the home screen.
+Plugging a USB cable into the X4 Pro charges normally and keeps the USB serial port free for `esptool` — it does **not** automatically mount the SD card or interrupt reading.
 
-Two details worth knowing:
+To mount the SD card as a USB drive on your computer:
 
-- **A reader that was asleep or off when you plugged it in does not mount.** It boots normally instead. That is
-  deliberate — it keeps the USB serial console available for flashing firmware with `esptool`, which is the reason
-  most people plug a reader into a computer in the first place. Wake the device first, then plug in, if you want the
-  drive.
-- **A wall charger looks like a computer at first.** The reader mounts, waits about twenty seconds for a computer that
-  is never going to answer, and then restarts to the home screen. Press any button (Power or a side key on the X4 Pro)
-  to skip the wait; a button press also ends USB Drive while a computer is connected.
+1. Plug the awake reader into your computer with a USB-C data cable.
+2. Tap **Power** to open the Control Centre and tap the **USB Drive** tile (it appears only while a USB cable is connected).
+3. Copy files to or from the mounted drive, then eject it on your computer (or unplug the cable, or press any button on the reader) to return cleanly to the home screen.
+
+> [!NOTE]
+> If no computer mounts the drive within about 20 seconds (for example, if you tap **USB Drive** while on a wall charger), the reader takes the SD card back automatically and returns to the home screen.
 
 ### 3.5.4 Firmware updates from the SD card
 
@@ -318,13 +333,19 @@ Firmware updates are files in a folder called `firmware` at the root of the SD c
 ```
 /firmware/firmware.bin            the firmware image
 /firmware/firmware.bin.sha256     its SHA-256 checksum
-/firmware/firmware.bin.version    the version (optional; written by the app)
+/firmware/firmware.bin.version    its version, such as 20260913.1914
+/firmware/firmware.bin.sig        its signature
 ```
 
-**From the app.** The X4 Pro Sync app sends the image over Bluetooth and the reader writes these files itself.
+**Only signed firmware installs this way.** The reader checks the signature against the project's key, and only
+offers an image that is newer than the running version.
 
-**By hand.** Plug the reader into a computer (USB Drive), copy `firmware.bin` into `/firmware`, and add
-`firmware.bin.sha256` with its checksum. The output of `sha256sum firmware.bin` works as-is:
+**From the app.** The Bluecarrel app sends the image over Bluetooth and the reader writes all four files itself.
+
+**By hand.** Plug the reader into a computer (USB Drive) and copy all four files into `/firmware`. A release has
+`bluecarrel-x4pro-<version>.bin` and `bluecarrel-x4pro-<version>.bin.sig`: copy them as `firmware.bin` and
+`firmware.bin.sig`. Write the version into `firmware.bin.version`, and the checksum into `firmware.bin.sha256`. The
+output of `sha256sum firmware.bin` works as-is:
 
 ```
 9f2c…a1  firmware.bin
@@ -333,8 +354,9 @@ Firmware updates are files in a folder called `firmware` at the root of the SD c
 On macOS use `shasum -a 256 firmware.bin`; on Windows, `certutil -hashfile firmware.bin SHA256` (paste just the hash).
 Eject the drive. Both routes then behave the same way.
 
-**What happens next.** The reader checks the folder about every 30 seconds. When it finds an image whose checksum
-matches, it shows **Firmware update found** over whatever is on screen, including an open book, with three choices:
+**What happens next.** The reader checks the folder about every 30 seconds. When it finds a signed, newer image whose
+checksum matches, it shows **Firmware update found** over whatever is on screen, including an open book, with three
+choices:
 
 - **Update Now:** closes the book (saving your place), installs, and restarts.
 - **Later:** installs the next time the reader goes to sleep, then goes back to sleep. When you wake it, it is on the
@@ -344,22 +366,32 @@ matches, it shows **Firmware update found** over whatever is on screen, includin
 The question stays on screen until you choose one. You can also leave it by going Home from the Control Centre; the
 update then waits in Settings.
 
-After a successful install the files are deleted, so the update is not offered again. An image whose checksum does not
-match is ignored and left on the card.
+Just before installing, the reader checks the image again. If it changed since you approved it, the install stops with
+*Image changed*. After a successful install the files are deleted, so the update is not offered again.
 
 **Auto-install.** With **Settings > System > Auto-install Firmware Updates** on, there is no question: a verified update
-installs the next time the reader sleeps.
+installs the next time the reader sleeps. This can only be changed on the reader, not from the app.
 
 **Where to see it.** The **Firmware** section of the Settings page (Control Centre > Settings on the X4 Pro) shows the
 running version (a build stamp such as `20260913.1914`) and the state of the card: *Up to date*, *Checking*,
-*ready to install*, *installs at sleep*, or *Invalid image*. The **Firmware Update** row in **Settings > System** shows
-the same state. When an update is ready, tap either one to get the same three choices.
+*ready to install* or *installs at sleep*. When an image is refused it shows why, and the files stay on the card:
+
+| Shown | Meaning |
+| --- | --- |
+| *Unsigned image* | No `firmware.bin.sig` |
+| *Bad signature* | The signature is not from the project's key, or does not match the image and version |
+| *Not newer* | The version is not newer than the running firmware |
+| *No version* | `firmware.bin.version` is missing or not in the `yyyyMMdd.HHmm` form |
+| *Hash mismatch* | The image does not match `firmware.bin.sha256` |
+| *Invalid image* | `firmware.bin.sha256` is unusable, or the image is too small |
+
+The **Firmware Update** row in **Settings > System** shows the same state. When an update is ready, tap either one to
+get the same three choices.
 
 > [!NOTE]
-> **The checksum is there to catch a bad copy, not to prove where the firmware came from.** Anyone who can write
-> `firmware.bin` onto the card can write `firmware.bin.sha256` beside it, so a matching checksum tells you the image is
-> intact, not that it is trustworthy. Only install firmware from a source you trust. The reader also checks that the
-> image is a valid firmware image for this device before installing it.
+> **Settings > System > SD Card Firmware Update** is different: it lets you pick any `.bin` on the card and installs it
+> after checking only that it is a valid image for this device. It does not need a signature, so use it only with
+> firmware you trust. Flashing over USB with `esptool` also always works.
 
 ### 3.6 Settings
 
@@ -507,16 +539,19 @@ The Settings screen allows you to configure the device's behavior. There are a f
 
 - **Clear Reading Cache**: Clear the internal SD card cache.
 
-- **Bluetooth**: Opens the Settings page with the Bluetooth and Firmware sections: pair a phone, see which phone is paired, or forget it. On the X4 Pro the Control Centre's Settings tile opens the same page — see [3.5.2](#352-bluetooth). *(Only on builds with the Bluetooth link, such as the X4 Pro.)*
+- **Bluetooth**: Opens the Settings page with the Bluetooth and Firmware sections: pair a phone, see which phone is paired, pair a new phone, or forget it. On the X4 Pro the Control Centre's Settings tile opens the same page — see [3.5.2](#352-bluetooth). *(Only on builds with the Bluetooth link, such as the X4 Pro.)*
 - **Firmware Update** *(Bluetooth builds)*: Shows whether an update is waiting on the SD card; tap it when one is ready. See [3.5.4](#354-firmware-updates-from-the-sd-card).
 - **Auto-install Firmware Updates**: Off (default) asks with Update Now / Later / Cancel when an update is found. On installs it at the next sleep without asking.
-- **Check for updates** *(not on the X4 Pro build)*: Check for Crosspoint firmware updates over Wi-Fi. On the X4 Pro, updates come from the X4 Pro Sync app or a file copied to `/firmware` — see [3.5.4](#354-firmware-updates-from-the-sd-card).
+- **Check for updates** *(not on the X4 Pro build)*: Check for Crosspoint firmware updates over Wi-Fi. On the X4 Pro, updates come from the Bluecarrel app or a file copied to `/firmware` — see [3.5.4](#354-firmware-updates-from-the-sd-card).
 
 - **Language**: Set the UI language. CrossPoint supports 32 languages: English, Spanish, French, German, Czech, Brazilian Portuguese, European Portuguese, Russian, Swedish, Romanian, Catalan, Ukrainian, Belarusian, Italian, Polish, Finnish, Danish, Dutch, Turkish, Kazakh, Hungarian, Lithuanian, Slovenian, Valencian, Hebrew, Arabic, Slovak, Bosnian, Vietnamese, Norwegian Bokmål, Indonesian, and Orangutan.
 
 - **Manage Fonts** *(not on the X4 Pro build: it is a download screen)*: Browse, download, and manage custom font families installed from the SD card. Fonts copied to the SD card by hand still work everywhere, and are selected under Reader -> Text. See [Custom Fonts (SD Card)](#38-custom-fonts-sd-card) for more information.
 
 #### 3.6.5 OPDS Servers (Multiple Libraries)
+
+> [!NOTE]
+> **Wi-Fi builds only (not compiled into X4 Pro).** On the X4 Pro, configure your Calibre-Web Automated server in the **Bluecarrel** Android app (**Settings → Calibre**); the reader's **Store** browses your catalogue over Bluetooth automatically.
 
 CrossPoint supports saving multiple OPDS servers and switching between them when browsing catalogs.
 
@@ -549,6 +584,9 @@ For web-based Wi-Fi network management, see [Web Settings (Wi-Fi + OPDS)](#366-w
 
 #### 3.6.6 Web Settings (Wi-Fi + OPDS)
 
+> [!NOTE]
+> **Wi-Fi builds only (not compiled into X4 Pro).**
+
 While in **File Transfer** mode, the web settings page includes management cards for both **Wi-Fi Networks** and **OPDS Servers**.
 
 1. On device: open **File Transfer** and connect through **Join a Network** or **Create Hotspot**.
@@ -563,6 +601,9 @@ Behavior notes:
 - The web UI can save hidden-network SSIDs, but connecting to hidden networks still depends on the device-side Wi-Fi connection flow.
 
 #### 3.6.7 KOReader Sync Quick Setup
+
+> [!NOTE]
+> **Wi-Fi builds only (not compiled into X4 Pro).** On the X4 Pro, reading positions sync to your Calibre-Web Automated `kosync` endpoint automatically over Bluetooth through the **Bluecarrel** Android app — no reader-side sync setup is required.
 
 CrossPoint can sync reading progress with KOReader-compatible sync servers.
 It also interoperates with KOReader apps/devices when they use the same server and credentials.
@@ -772,25 +813,29 @@ The role of the side buttons can be swapped in the **[Controls Settings](#363-co
 
 If the **Short Power Button Click** setting is set to "Page Turn", you can also turn to the next page by briefly pressing the Power button.
 
-**Touch page turns (touch devices such as the X4 Pro).** Think of the page as a 4 x 4 grid:
+**Touch page turns (touch devices such as the X4 Pro).** Think of the page as a 4 x 4 grid. Page turns own every
+cell except the four in the middle of the top and bottom rows:
 
 ```
-+----+----+----+----+
-|    |    |    |    |
-+----+----+----+----+
-|back|    |    |next|
-+----+----+----+----+
-|back|    |    |next|
-+----+----+----+----+
-|    |    |    |    |
-+----+----+----+----+
++------+------+------+------+
+| back |  Control Centre    |
+|      +------+------+ next |
+| back | next | next | next |
+| back | next | next | next |
+|      +------+------+      |
+| back |   Reader Menu      |
++------+------+------+------+
 ```
 
-- Tap the middle two cells of the **left** column to go back a page, and the middle two cells of the **right** column to
-  go forward.
-- **Touch Reader Controls > Inverted Tap** swaps the two sides. **Swipe** also turns pages with a horizontal swipe.
-- Tapping the centre of the page opens the reader menu. The top and bottom rows do not turn pages.
-- A link inside a page-turn cell is followed instead of turning the page.
+- Tap anywhere in the **left column** to go back a page. Everything else turns forward: the **right column** and the
+  **middle block**.
+- **Touch Reader Controls > Inverted Tap** swaps the two outer columns, so the left column turns forward. The middle
+  block always turns forward. **Swipe** also turns pages with a horizontal swipe.
+- Tap the **top centre** (the two middle cells of the top row) to open the Control Centre: brightness, warmth, dark
+  mode and the rest.
+- Tap the **bottom centre** (the two middle cells of the bottom row) to open the reader menu: font, chapters and the
+  rest.
+- A link is followed instead of turning the page, wherever it is on the page.
 - Page-turn taps and link taps follow the touchscreen switch (the **Touch** tile in the Control Centre): with touch
   off, only the side keys turn pages.
 
@@ -856,7 +901,7 @@ Available options include:
 - **Take screenshot** – Save a screenshot of the current page to the `screenshots/` folder.
 - **Show page as QR** – Display a QR code encoding the current reading position.
 - **Go Home** – Close the book and return to the Home screen.
-- **Sync Progress** – Push or pull reading progress with a KOReader sync server (see [KOReader Sync Quick Setup](#367-koreader-sync-quick-setup)). *(Not on the X4 Pro build, where the X4 Pro Sync app syncs positions over Bluetooth.)*
+- **Sync Progress** – Push or pull reading progress with a KOReader sync server (see [KOReader Sync Quick Setup](#367-koreader-sync-quick-setup)). *(Not on the X4 Pro build, where the Bluecarrel app syncs positions over Bluetooth.)*
 - **Delete Book Cache** – Clear the cached layout data for the current book, forcing a re-index on next open.
 
 Press **Back** at any time to close the menu and return to your current page.

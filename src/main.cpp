@@ -30,11 +30,15 @@
 #include "CrossPointState.h"
 #include "DeviceSleep.h"
 #include "MappedInputManager.h"
+#include "PowerLog.h"
+#include "PowerStats.h"
 #include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
 #include "activities/settings/FirmwareReadyActivity.h"
+#include "activities/settings/BlePairPromptActivity.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/RenderLock.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "activities/reader/ReaderUtils.h"
 #include "components/UITheme.h"
@@ -47,7 +51,9 @@
 #include "network/FirmwareStaging.h"
 #include "network/FirmwareWatcher.h"
 #include "platform/UsbSerialJtagHandoff.h"
+#include "CpuDoze.h"
 #if FREEINK_CAP_BLE_TRANSFER
+#include "network/BleDutyCycle.h"
 #include "network/BleLink.h"
 #endif
 #include "util/ButtonNavigator.h"
@@ -141,6 +147,12 @@ constexpr uint32_t SILENT_REBOOT_MAGIC = 0xC1EAB007;
 constexpr uint32_t SILENT_REBOOT_TARGET_HOME = 0;
 constexpr uint32_t SILENT_REBOOT_TARGET_READER = 1;
 constexpr uint32_t SILENT_REBOOT_TARGET_SLEEP = 2;
+// Home, but with the first paint on a clean waveform. The USB Drive handover
+// leaves its notice on the glass and its silent reboot tells the panel driver
+// the displayed frame is already the right one (HalDisplay::begin(seamless)),
+// so a differential first paint would leave the notice showing through.
+constexpr uint32_t SILENT_REBOOT_TARGET_HOME_CLEAN = 3;
+constexpr uint32_t SILENT_REBOOT_TARGET_MAX = SILENT_REBOOT_TARGET_HOME_CLEAN;
 
 // How the device is coming back to life, resolved once at boot. Both resume
 // flows suppress the splash and leave the panel holding its pre-boot frame; a
@@ -368,6 +380,15 @@ void requestDeviceSleep() { deviceSleepRequested = true; }
 // the filesystem is STILL ATTACHED -- see the call site -- because every glyph
 // here comes off the SD card.
 static void drawUsbDriveNotice() {
+  // This is a UI screen, so it is drawn in the UI frame -- the control centre
+  // can be opened over a reader that has the renderer turned, and the panel's
+  // own Settings and Home tiles put the frame back for the same reason.
+  ReaderUtils::applyUiOrientation(renderer);
+  // Output polarity is normally set per render by ActivityManager, which is no
+  // longer running by the time this paints: state it here so the notice follows
+  // the night-mode setting instead of whatever the last render left behind.
+  display.setInverted(SETTINGS.screenInverted != 0);
+
   const int screenWidth = renderer.getScreenWidth();
   const int screenHeight = renderer.getScreenHeight();
   renderer.clearScreen();
@@ -450,6 +471,15 @@ static bool loadSleepFrameBuffer() {
 
 // Enter deep sleep mode
 void enterDeepSleep(const bool fromTimeout) {
+  // The raw card belongs to the host. Sleeping paints a sleep screen (fonts come
+  // off that card) and writes state to it, so every sleep path has to stop here
+  // -- the inactivity timer, the power hold and the Sleep tile alike. Guarded in
+  // the one place every caller passes through rather than at each call site. The
+  // host releasing the card reboots the device anyway, so nothing is lost.
+  if (Storage.usbDriveHandoffPending()) {
+    LOG_INF("SLP", "sleep refused: the SD card is handed to the USB host");
+    return;
+  }
   if (installAtSleepStartedMs != 0 && millis() - installAtSleepStartedMs < INSTALL_AT_SLEEP_GRACE_MS) return;
   // "Later" on the update prompt, or auto-install: the reader is being put down,
   // the one moment an install interrupts nobody. Install, reboot, and the reboot
@@ -500,24 +530,65 @@ void enterDeepSleep(const bool fromTimeout) {
   }
 #endif
 
+  // The sleep screen is the last frame. Nothing may repaint over it, and in
+  // night mode nothing may even re-resolve the polarity: SleepActivity bakes the
+  // inversion into the framebuffer and then clears the output polarity, so a
+  // later render re-applies it on top and the whole page comes back LIGHT -- a
+  // white flash in a dark room. The sync window below connects a phone after
+  // that paint, and publishStatus() asks for a repaint when the link
+  // authenticates, which is exactly that render. Closing the latch here also
+  // waits out any render already in flight.
+  activityManager.stopRenderingAndPaint(nullptr);
+
+#if FREEINK_CAP_BLE_TRANSFER
+  // The sleep screen is up, so the reader already looks asleep -- which is the
+  // moment to spend a few seconds on the phone. While a book was open the radio
+  // has been parked between windows, so this is the last chance to hand over the
+  // reading position, pick up a queued book and see a firmware drop before the
+  // chip goes down for what may be days. Above noteSleep() so the radio time it
+  // spends lands in this awake session's summary rather than vanishing.
+  if (!sleepAfterUpdateBoot && bleDutyCycle.parked()) {
+    const bool synced = bleDutyCycle.runWindowBlocking("sleep");
+    LOG_INF("SLP", "sleep sync %s", synced ? "done" : "no phone");
+  }
+#endif
+
+  // Before anything is torn down. noteSleep() writes the sleep line, the awake-
+  // session summary and the gauge snapshot the next wake measures against, and
+  // FLUSHES, then refuses every further write -- so the card is finished with
+  // here, not racing BleLink::prepareForDeepSleep() or the SD shutdown below.
+  // The teardown ordering is what the last release's sleep crash was.
+  // "requested" covers both ways a user asks for sleep -- the power hold and
+  // the control centre's Sleep tile -- which is all this layer can tell apart.
+  power_log::noteSleep(fromTimeout ? "idle timeout" : "requested");
+
 #if FREEINK_CAP_BLE_TRANSFER
   // Say goodnight before the radio goes down. The reader is a peripheral, so a
   // phone that is not told cannot distinguish "asleep" from "out of range" or
   // "crashed" -- it only ever sees the link drop. One notification turns that
   // ambiguity into a fact and makes the app's last-known state trustworthy
   // rather than merely stale.
+  LOG_INF("SLP", "sleep: ble stopping");
   BLE_LINK.notifySleeping();
 
-  // Before the SD card goes: end() writes nothing, but it does close files and it
-  // must not be racing a mount teardown. Deep sleep would otherwise hold the
-  // modem power domain alive for a device nobody is using.
-  BLE_LINK.end();
+  // Before the SD card goes: this closes files and clears the link's scratch
+  // documents, and must not be racing a mount teardown. It deliberately leaves
+  // the NimBLE stack up -- deep sleep powers the radio down with the rest of the
+  // chip, and deinitialising it here is where the reader panicked
+  // (BleLink::prepareForDeepSleep).
+  BLE_LINK.prepareForDeepSleep();
+  LOG_INF("SLP", "sleep: ble stopped");
 #endif
+
+  // Before anything arms the real sleep: the doze's timer and GPIO wake sources
+  // are global, so one left armed from a 50 ms doze would wake the reader 50 ms
+  // into a night's sleep, over and over.
+  cpu_doze::disarmForDeepSleep();
 
   halTiltSensor.deepSleep();
   display.deepSleep();
   Storage.prepareForDeepSleep();
-  LOG_DBG("MAIN", "Entering deep sleep");
+  LOG_INF("SLP", "sleep: entering deep sleep");
 
   powerManager.startDeepSleep(gpio);
 }
@@ -537,6 +608,14 @@ void setupDisplayAndFonts(bool seamless = false) {
 #endif
 
   display.begin(seamless);
+#if BOARD_HAS_PSRAM
+  // The panel's waveform runs 0.3-2 s per refresh with the CPU only polling
+  // BUSY; run that wait at the low clock (HalPowerManager::panelWaitBeginHook).
+  // PSRAM boards only: their low clock is 80 MHz, which leaves the APB (SPI to
+  // the SD card and panel) untouched. The C3's 10 MHz would retime the SD bus
+  // under a main loop that may be using it.
+  display.setBusyWaitHooks(HalPowerManager::panelWaitBeginHook, HalPowerManager::panelWaitEndHook);
+#endif
   renderer.begin();
   // Every screen that is not a reader page lays out in the device's UI frame:
   // portrait on boards that have a portrait mode, the panel's native 800x480
@@ -574,6 +653,20 @@ void setupDisplayAndFonts(bool seamless = false) {
   LOG_DBG("MAIN", "Fonts setup");
 }
 
+// Short, stable names for the power log's wake line.
+static const char* wakeReasonName(const HalGPIO::WakeupReason reason) {
+  switch (reason) {
+    case HalGPIO::WakeupReason::PowerButton:
+      return "power button";
+    case HalGPIO::WakeupReason::AfterUSBPower:
+      return "usb power";
+    case HalGPIO::WakeupReason::AfterFlash:
+      return "flash";
+    default:
+      return "reset";
+  }
+}
+
 void setup() {
   BoardConfig::holdPowerRails();
 
@@ -598,7 +691,7 @@ void setup() {
   // Bound the target range too — RTC_NOINIT memory is uninitialized on cold boot.
   const bool isSilentReboot = (silentRebootMagic == SILENT_REBOOT_MAGIC);
   const uint32_t snapshotTarget =
-      (isSilentReboot && silentRebootTarget <= SILENT_REBOOT_TARGET_SLEEP) ? silentRebootTarget : 0;
+      (isSilentReboot && silentRebootTarget <= SILENT_REBOOT_TARGET_MAX) ? silentRebootTarget : 0;
   silentRebootMagic = 0;
   silentRebootTarget = 0;
 
@@ -669,6 +762,19 @@ void setup() {
   // light off unless Restore Light on Wake is enabled; silent maintenance
   // reboots preserve the live state so they do not unexpectedly go dark.
   const bool restoreLightOn = SETTINGS.frontlightOn != 0 && (SETTINGS.frontlightRestoreOnWake != 0 || isSilentReboot);
+#ifdef FREEINK_FRONTLIGHT_LS
+  // The light has to keep burning while the CPU dozes between page turns, so its
+  // LEDC timer is clocked from RC_FAST rather than the APB that light sleep stops.
+  // RC_FAST is only ~17.5 MHz and cannot divide the board profile's stock 25 kHz
+  // at 10-bit (that needs 25.6 MHz); ledc_timer_config() would refuse and leave
+  // the reader with no frontlight at all. 10 kHz divides to 1750 steps, so the
+  // full 10-bit duty range survives, and it is far above anything visible as
+  // flicker. Set here rather than in the board profile because the profile lives
+  // in the freeink-sdk submodule, which a release checks out clean.
+  if (BoardConfig::isX4Pro() && BoardConfig::ACTIVE.frontlight.pwmFrequency > 10000) {
+    BoardConfig::ACTIVE.frontlight.pwmFrequency = 10000;
+  }
+#endif
   Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn);
 
   switch (wakeupReason) {
@@ -705,6 +811,11 @@ void setup() {
       break;
   }
 
+  // After the switch above: a ghost wake and a USB-power cold boot go straight
+  // back to sleep from there, and neither may consume the sleep snapshot the
+  // next real wake is going to measure standby drain against.
+  power_log::begin(wakeReasonName(wakeupReason));
+
   LOG_DBG("MAIN", "Starting CrossPoint version " CROSSPOINT_VERSION);
 
   // Resolve the single boot-presentation decision. Skipping the splash also
@@ -720,6 +831,17 @@ void setup() {
 
   setupDisplayAndFonts(resume != BootResume::Splash);
 
+  // State the output polarity BEFORE anything paints. ActivityManager resolves
+  // it per render, but a wake starts from the driver's default (not inverted),
+  // so in dark mode the first render CHANGES it -- and a changed polarity marks
+  // the inversion dirty, which promotes that paint from FAST to HALF
+  // (FreeInkDisplay::displayBuffer). A HALF refresh is a full flashing cycle, so
+  // switching the reader on in dark mode flashed the page white every time.
+  // Setting it here makes the first render's call a no-op and the paint stays
+  // FAST. The Quick Resume branch below states it again for its own restore,
+  // which is now redundant but harmless.
+  display.setInverted(SETTINGS.screenInverted != 0);
+
   switch (resume) {
     case BootResume::Silent:
       // Splash skipped: the routing block below picks the target activity; the
@@ -732,6 +854,11 @@ void setup() {
       APP_STATE.showBootScreen = true;
       APP_STATE.saveToFile();
       if (Storage.exists(SLEEP_FRAME_FILE) && loadSleepFrameBuffer()) {
+        // The saved frame is logical, and SleepActivity left night mode's output
+        // polarity on when it painted it. Restore that polarity before pushing
+        // it back, or the wake paint flashes the page light until the first
+        // reader render inverts it again.
+        display.setInverted(SETTINGS.screenInverted != 0);
         const bool useDifferentialRefresh = gpio.deviceIsX3();
         if (useDifferentialRefresh) {
           // begin() clears the X3 controller RAM, so restore the saved frame as
@@ -757,8 +884,6 @@ void setup() {
       break;
   }
 
-  // Output polarity is resolved per render by ActivityManager (night mode
-  // inverts only the reading surfaces), so nothing to restore here.
 
   if (recoveryFirmwareMode) {
     // Skip normal home/reader routing: jump straight into the SD firmware picker.
@@ -780,7 +905,11 @@ void setup() {
     // target == home (or reader with no open book): land on home — don't fall
     // through to the sleep-wake "resume reader" logic, which fires on stale
     // openEpubPath + lastSleepFromReader from a prior session.
-    activityManager.goHome();
+    //
+    // Coming back from USB Drive the panel still holds the full-screen notice,
+    // so that target asks Home for a clean first paint rather than a partial
+    // one that would leave the notice underneath.
+    activityManager.goHome(HomeMenuItem::NONE, snapshotTarget == SILENT_REBOOT_TARGET_HOME_CLEAN);
   } else if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader ||
              mappedInputManager.isPressed(MappedInputManager::Button::Back) || APP_STATE.readerActivityLoadCount > 0) {
     // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
@@ -812,6 +941,10 @@ void setup() {
     gpio.update();
   }
 
+  // After the input layer and the touch rail are up: the doze samples the touch
+  // interrupt's resting level to work out which way it asserts.
+  cpu_doze::begin();
+
   allowSleepAt = millis() + 2000;
 
 #if FREEINK_CAP_BLE_TRANSFER
@@ -835,6 +968,12 @@ void loop() {
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
   static unsigned long lastMemPrint = 0;
+  power_stats::noteLoopPass(loopStartTime, gpio.touchReadCount());
+#if FREEINK_CAP_BLE_TRANSFER
+  // Above every early return in this function: the radio share has to cover the
+  // whole awake stretch, including the passes that bail out early.
+  power_stats::noteRadioState(loopStartTime, BLE_LINK.isRadioAsleep());
+#endif
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   // The side-key scheme is context-sensitive, so the input layer has to know
@@ -842,18 +981,25 @@ void loop() {
   // the side keys are page keys and nothing else; outside it they also carry
   // Back and Select on a hold (see MappedInputManager::setInBookContext).
   MappedInputManager::setInBookContext(activityManager.isReaderPageActive());
-#if FREEINK_CAP_BLE_TRANSFER
   {
-    // Tell the phone the moment a book opens or closes, rather than at the next
-    // 60-second heartbeat: the app marks the open book in its library.
+    // One edge, two consumers. The phone is told the moment a book opens or
+    // closes rather than at the next 60-second heartbeat (the app marks the open
+    // book in its library), and it is also the power log's book event: a page
+    // turn is not an event, opening and putting a book down is.
     static bool lastReaderOpen = false;
     const bool readerOpen = activityManager.isReaderActivity();
     if (readerOpen != lastReaderOpen) {
       lastReaderOpen = readerOpen;
-      BLE_LINK.notePositionChanged();
+#if FREEINK_CAP_BLE_TRANSFER
+      BLE_LINK.notePositionChanged(/*immediate=*/true);
+#endif
+      if (readerOpen) {
+        power_log::noteBookOpen(APP_STATE.openEpubPath.c_str());
+      } else {
+        power_log::noteBookClose(APP_STATE.openEpubPath.c_str());
+      }
     }
   }
-#endif
   mappedInputManager.update();
 
   if (activityManager.requiresExclusiveStorageLoop()) {
@@ -877,12 +1023,26 @@ void loop() {
   // every activity. Below the exclusive-storage return above on purpose: while
   // USB Drive owns the raw card there is no filesystem for a transfer to land on.
   BLE_LINK.tick();
+  {
+    // Decided here rather than inside the link, because the policy's input is
+    // what is on screen: a book open is the state worth parking the radio for.
+    BleDutyCycle::Context dutyCtx;
+    dutyCtx.bookOpen = activityManager.isReaderActivity();
+    dutyCtx.charging = gpio.isUsbConnected();
+    dutyCtx.holdLinkUp = BLE_LINK.pairingWindowOpen() || BLE_LINK.pairPromptPending();
+    bleDutyCycle.update(dutyCtx);
+  }
 #endif
 
   // Look for a firmware image in the drop folder. Idle cost is two existence
   // checks every thirty seconds; the hashing it may start is spread a few KB per
   // tick so nothing here blocks a page turn.
   FIRMWARE_WATCHER.tick();
+
+  // Below the exclusive-storage return above, like the link: there is no
+  // filesystem to append to while USB Drive owns the raw card.
+  power_log::noteChargerState(gpio.isUsbConnected());
+  power_log::tick();
 
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
 
@@ -984,8 +1144,25 @@ void loop() {
     return;
   }
 
+  // A cable holds the inactivity timer off. A plugged-in reader is charging or
+  // being worked on from a computer, and the one thing an inactivity sleep can
+  // do there is interrupt it: USB Drive stops being offerable, the serial
+  // monitor goes quiet, and the charge the timer was meant to protect is coming
+  // in anyway. An explicit request still sleeps -- the power hold and the Sleep
+  // tile are above this and unaffected.
+  //
+  // Held as its own timestamp rather than folded into lastActivityTime so the
+  // idle clock drop and the longer loop delay at the end of loop() still happen
+  // while plugged in, and so unplugging starts a fresh timeout instead of
+  // sleeping the instant the cable leaves.
+  static unsigned long lastUsbSeenTime = millis();
+  if (gpio.isUsbConnected()) lastUsbSeenTime = millis();
+  // Signed difference, so the later of the two is picked across a millis() wrap.
+  const unsigned long idleSinceMs =
+      static_cast<long>(lastUsbSeenTime - lastActivityTime) > 0 ? lastUsbSeenTime : lastActivityTime;
+
   const unsigned long sleepTimeoutMs = SETTINGS.getSleepTimeoutMs();
-  if (sleepTimeoutMs > 0 && millis() - lastActivityTime >= sleepTimeoutMs) {
+  if (sleepTimeoutMs > 0 && millis() - idleSinceMs >= sleepTimeoutMs) {
     LOG_DBG("SLP", "Auto-sleep triggered after %lu ms of inactivity", sleepTimeoutMs);
     enterDeepSleep(true);
     // This should never be hit as `enterDeepSleep` calls esp_deep_sleep_start
@@ -1096,9 +1273,10 @@ void loop() {
       Storage.endUsbDrive();
       Storage.setUsbDriveHandoffPending(false);
       // Deliberately not restartToHomeAfterStorageHandoff(): that draws a popup,
-      // and the filesystem the fonts live on has only just come back. A reboot
-      // shows the boot screen anyway.
-      silentRebootTarget = SILENT_REBOOT_TARGET_HOME;
+      // and the filesystem the fonts live on has only just come back. The
+      // reboot is silent, so the notice stays on the glass until Home's first
+      // paint -- which is why that paint has to be a clean one.
+      silentRebootTarget = SILENT_REBOOT_TARGET_HOME_CLEAN;
       silentRebootMagic = SILENT_REBOOT_MAGIC;
       handoffUsbOtgToSerialJtag();
       ESP.restart();
@@ -1115,7 +1293,7 @@ void loop() {
       LOG_INF("USB", "user ended USB Drive from the device");
       Storage.endUsbDrive();
       Storage.setUsbDriveHandoffPending(false);
-      silentRebootTarget = SILENT_REBOOT_TARGET_HOME;
+      silentRebootTarget = SILENT_REBOOT_TARGET_HOME_CLEAN;
       silentRebootMagic = SILENT_REBOOT_MAGIC;
       handoffUsbOtgToSerialJtag();
       ESP.restart();
@@ -1151,14 +1329,16 @@ void loop() {
       // which is the original "USB locks it up". E-ink holds an image with no
       // power and no card, so a frame put up now simply stays up for as long as
       // the host has the volume.
-      // Settle the render task BEFORE painting, not after. requestUpdateAndWait
-      // repaints whatever activity is current -- so running it after the notice
-      // was drawn simply painted over it. Its job here is to make sure no
-      // render is in flight when the card goes away; once it returns, nothing
-      // further is queued and the framebuffer is ours.
+      // RETIRE THE RENDER TASK, THEN PAINT. Settling it with a render is not
+      // enough: closing the control centre queues a repaint of the screen
+      // underneath, and render notifications queue, so a render can start the
+      // moment the settling one ends -- into the same single framebuffer this
+      // notice is drawn in, which is what "blended with the book" is.
+      // stopRenderingAndPaint() closes the latch before waiting, so no further
+      // render starts, and nothing repaints over the notice afterwards either
+      // (the reader would reach for fonts the host now owns).
       Storage.setUsbDriveHandoffPending(true);
-      activityManager.requestUpdateAndWait();
-      drawUsbDriveNotice();
+      activityManager.stopRenderingAndPaint(&drawUsbDriveNotice);
 #if FREEINK_CAP_BLE_TRANSFER
       BLE_LINK.end();
 #endif
@@ -1172,12 +1352,25 @@ void loop() {
         BLE_LINK.begin();
 #endif
         Storage.setUsbDriveHandoffPending(false);
+        // The notice was not the last frame after all, and the card never left,
+        // so put the screen underneath back.
+        activityManager.resumeRendering();
         activityManager.requestUpdate();
       }
       return;
     }
   }
 
+#endif
+
+#if FREEINK_CAP_BLE_TRANSFER
+  // A phone sent `pair` with the pairing window closed. Asked over whatever is on
+  // screen, a book included, the way the firmware offer below is; BleLink refuses
+  // the request itself if nobody answers within its deadline.
+  if (!activityManager.preventAutoSleep() && BLE_LINK.takePairPromptRequest()) {
+    activityManager.pushActivity(std::make_unique<BlePairPromptActivity>(renderer, mappedInputManager));
+    return;
+  }
 #endif
 
   // A verified image is waiting. Offered at once, over whatever is on screen --
@@ -1217,10 +1410,51 @@ void loop() {
     if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS) {
       // If we've been inactive for a while, increase the delay to save power
       powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity
-      delay(50);
+      // Nothing has happened for seconds, which on this device means a page is
+      // being read. Spend the wait with the core stopped rather than spinning at
+      // 80 MHz; a key or a touch wakes it early, so a page turn pays nothing.
+      cpu_doze::Preconditions doze;
+      float heldX = 0.0f;
+      float heldY = 0.0f;
+      doze.usbPresent = gpio.isUsbConnected() || static_cast<bool>(Serial);
+      doze.inputIdle = !gpio.isPressed(HalGPIO::BTN_UP) && !gpio.isPressed(HalGPIO::BTN_DOWN) &&
+                       !gpio.isPressed(HalGPIO::BTN_POWER) && !gpio.isTouchHeldAt(heldX, heldY);
+      doze.renderIdle = !RenderLock::peek();
+      uint32_t dozeMs = cpu_doze::recommendedSliceMs(MappedInputManager::isTouchInputEnabled());
+#if FREEINK_CAP_BLE_TRANSFER
+      doze.radioParked = BLE_LINK.isRadioQuietForDoze();
+      const uint32_t untilWindow = bleDutyCycle.msUntilWindow();
+      if (untilWindow > 0 && untilWindow < dozeMs) dozeMs = untilWindow;
+#else
+      doze.radioParked = true;  // no radio to keep awake on this board
+#endif
+      if (sleepTimeoutMs > 0) {
+        const unsigned long elapsedIdle = millis() - idleSinceMs;
+        const uint32_t untilSleep =
+            elapsedIdle >= sleepTimeoutMs ? 0 : static_cast<uint32_t>(sleepTimeoutMs - elapsedIdle);
+        if (untilSleep < dozeMs) dozeMs = untilSleep;
+      }
+      const uint32_t untilLog = power_log::msUntilNextWork();
+      if (untilLog < dozeMs) dozeMs = untilLog;
+
+#if FREEINK_CAP_BLE_TRANSFER
+      if (dozeMs < 50 || !cpu_doze::doze(dozeMs, doze)) {
+        BLE_LINK.waitForWork(dozeMs < 50 ? (dozeMs > 0 ? dozeMs : 10) : 50);
+      }
+#else
+      if (dozeMs < 50 || !cpu_doze::doze(dozeMs, doze)) {
+        delay(dozeMs < 50 ? (dozeMs > 0 ? dozeMs : 10) : 50);
+      }
+#endif
     } else {
       // Short delay to prevent tight loop while still being responsive
+#if FREEINK_CAP_BLE_TRANSFER
+      // Same sleep, but a queued control write (get_ack, commit, start_get) ends
+      // it, so a reply is not held back until the delay runs out.
+      BLE_LINK.waitForWork(10);
+#else
       delay(10);
+#endif
     }
   }
 }

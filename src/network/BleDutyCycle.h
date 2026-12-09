@@ -48,7 +48,7 @@ class BleDutyCycle {
   static constexpr uint32_t SETTLE_MS = 2000UL;
   // How long a connected, authenticated phone may say nothing before its
   // reading-window session is treated as finished.
-  static constexpr uint32_t SESSION_IDLE_MS = 20UL * 1000UL;
+  static constexpr uint32_t SESSION_IDLE_MS = 8UL * 1000UL;
   // On the way into deep sleep, exit the sync window once an authenticated
   // phone has finished its sync and gone quiet for this long.
   static constexpr uint32_t SLEEP_SESSION_IDLE_MS = 4UL * 1000UL;

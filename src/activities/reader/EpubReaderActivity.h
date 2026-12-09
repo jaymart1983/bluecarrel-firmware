@@ -128,6 +128,15 @@ class EpubReaderActivity final : public ReaderActivity {
   int lastSavedSpineIndex = -1;
   int lastSavedPage = -1;
   int lastSavedPageCount = -1;
+  // Same-chapter page turns debounce SD writes for PROGRESS_SAVE_DEBOUNCE_MS so
+  // rapid flipping avoids repeated SDMMC write bursts; chapter changes, menu
+  // jumps, and exit/sleep flush immediately.
+  static constexpr unsigned long PROGRESS_SAVE_DEBOUNCE_MS = 2500;
+  std::atomic<bool> progressDirty{false};
+  unsigned long progressDirtySinceMs = 0;
+  int pendingSaveSpineIndex = -1;
+  int pendingSavePage = -1;
+  int pendingSavePageCount = -1;
 
   static constexpr int BUILD_PAGES_PER_CHUNK = 8;
   static constexpr int BACKGROUND_BUILD_PAGES_PER_TICK = 2;
@@ -151,14 +160,17 @@ class EpubReaderActivity final : public ReaderActivity {
   void clearDeferredReposition();
   void rememberCurrentContentOffset();
   bool saveProgress(int spineIndex, int currentPage, int pageCount);
+  void scheduleProgressSave(int spineIndex, int currentPage, int pageCount, bool immediate = false);
+  void flushPendingProgress();
   // Float, not int: an int quantised every jump to 1% of the book. See the
   // definition for why that matters once positions arrive from elsewhere.
   void jumpToPercent(float percent);
   // Directly to a spine item and a fraction through it, skipping the
   // percentage -> byte offset -> file-size search jumpToPercent has to do.
   void jumpToSpine(int spineIndex, float fraction);
-  // A synced position is looked for ONCE per visit to this book.
-  bool syncJumpChecked = false;
+  // Checked once on open and re-checked whenever BLE stages a newer syncjump.bin.
+  bool syncJumpCheckedOnce = false;
+  uint32_t lastCheckedSyncJumpGen = 0;
   bool syncJumpPromptActive = false;
   bool hasLocalSavedProgress = false;
   bool pendingJumpHasSpine = false;
@@ -234,6 +246,7 @@ class EpubReaderActivity final : public ReaderActivity {
   void onReturnFromEndOfBook() override;
 
   bool skipLoopDelay() override;
+  uint32_t msUntilNextWork() const override;
 
   ScreenshotInfo getScreenshotInfo() const override;
   CrossPointPosition getCurrentPosition() const;

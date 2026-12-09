@@ -8,6 +8,7 @@
 #include <Txt.h>
 #include <Xtc.h>
 
+#include <atomic>
 #include <cctype>
 
 #include "activities/reader/ProgressFile.h"
@@ -16,6 +17,7 @@ namespace {
 
 constexpr const char* TAG = "BSYN";
 constexpr const char* CACHE_ROOT = "/.crosspoint";
+std::atomic<uint32_t> g_syncJumpGen{0};
 
 int hexValue(const char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -204,6 +206,7 @@ ApplyResult applyProgress(const char* booksRoot, const std::string& relativePath
       LOG_ERR(TAG, "Could not write sync jump for %s", relativePath.c_str());
       return ApplyResult::WRITE_FAILED;
     }
+    g_syncJumpGen.fetch_add(1, std::memory_order_release);
     LOG_INF(TAG, "Staged forward sync prompt for %s: %u bp (spine %u/%u @ %lu)", relativePath.c_str(),
             static_cast<unsigned>(percentBp), static_cast<unsigned>(sIdx), static_cast<unsigned>(sCnt),
             static_cast<unsigned long>(timestamp));
@@ -214,6 +217,8 @@ ApplyResult applyProgress(const char* booksRoot, const std::string& relativePath
     if (!ProgressFile::writeSyncJump(cachePath, jump.spineIndex, jump.fraction, jump.spineCount, percentBp,
                                      timestamp)) {
       LOG_ERR(TAG, "Could not write sync jump for %s", relativePath.c_str());
+    } else {
+      g_syncJumpGen.fetch_add(1, std::memory_order_release);
     }
   }
 
@@ -224,5 +229,7 @@ ApplyResult applyProgress(const char* booksRoot, const std::string& relativePath
           static_cast<unsigned long>(timestamp));
   return ApplyResult::APPLIED;
 }
+
+uint32_t syncJumpGeneration() { return g_syncJumpGen.load(std::memory_order_acquire); }
 
 }  // namespace BookProgressSync

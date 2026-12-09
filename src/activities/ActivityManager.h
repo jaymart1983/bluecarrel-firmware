@@ -157,6 +157,7 @@ class ActivityManager {
   bool isReaderPageActive() const;
   bool handleForcedRefresh();
   bool skipLoopDelay() const;
+  uint32_t msUntilNextWork() const;
   ScreenshotInfo getScreenshotInfo() const;
 
   // If immediate is true, the update will be triggered immediately.

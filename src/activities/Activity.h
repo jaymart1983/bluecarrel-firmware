@@ -2,6 +2,7 @@
 #include <Logging.h>
 
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -43,6 +44,10 @@ class Activity {
 
   virtual bool skipLoopDelay() { return false; }
   virtual bool preventAutoSleep() { return false; }
+  // Milliseconds until this activity has scheduled background work (such as a
+  // debounced progress flush), or UINT32_MAX when idle. Light sleep clamps its
+  // timer wake to this deadline.
+  virtual uint32_t msUntilNextWork() const { return UINT32_MAX; }
   // Exclusive storage activities suspend global controls and normal activity
   // transitions so no filesystem code races a raw SD-card owner.
   virtual bool requiresExclusiveStorageLoop() const { return false; }

@@ -486,6 +486,10 @@ bool ActivityManager::handleForcedRefresh() { return currentActivity && currentA
 
 bool ActivityManager::skipLoopDelay() const { return currentActivity && currentActivity->skipLoopDelay(); }
 
+uint32_t ActivityManager::msUntilNextWork() const {
+  return currentActivity ? currentActivity->msUntilNextWork() : UINT32_MAX;
+}
+
 ScreenshotInfo ActivityManager::getScreenshotInfo() const {
   if (currentActivity) {
     return currentActivity->getScreenshotInfo();

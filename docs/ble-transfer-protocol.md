@@ -1315,3 +1315,22 @@ saved position. A change still waiting is sent with the book-close and sleep not
 never held back.
 
 Clients should still handle `state: "error"` for rejected operations.
+
+## USB-assisted pairing handoff
+
+Over the ESP32-S3 USB-Serial/JTAG console (115200 baud, line-terminated), a connected host may send:
+
+```text
+CMD:USB_PAIR
+```
+
+When BLE is running and USB Drive is not active, the reader switches to `BlePairingActivity`, opens the BLE pairing
+window with fast advertising, and replies with a single JSON line:
+
+```text
+USB_PAIR:{"ble_addr":"AA:BB:CC:DD:EE:FF","device_id":"...","name":"Bluecarrel","protocol_version":2}
+```
+
+If BLE is unavailable (or USB Drive owns the card), the reader replies `USB_PAIR_ERR:ble_unavailable`. No secret
+crosses USB: the companion app uses `ble_addr` to connect directly without scanning and completes normal Security v2
+LE Secure Connections passkey bonding + `pair` + `hello`.

@@ -20,6 +20,7 @@
 #include <iterator>
 #include <limits>
 
+#include "../../util/BookProgressSync.h"
 #include "../../util/BookmarkFile.h"
 #include "BookmarkEntry.h"
 #include "CrossPointSettings.h"
@@ -173,8 +174,11 @@ EpubReaderActivity::~EpubReaderActivity() {
   discardOverlayPage();  // free the overlay's page snapshot if one is held
 
   if (footnoteDepth > 0 && epub) {
+    progressDirty = false;
     const SavedPosition& origin = savedPositions[0];
     saveProgress(origin.spineIndex, origin.pageNumber, 0);
+  } else {
+    flushPendingProgress();
   }
 
   section.reset();
@@ -367,22 +371,39 @@ void EpubReaderActivity::loop() {
     return;
   }
 
-  // A position that arrived from another device while this book was closed.
+  if (progressDirty.load(std::memory_order_acquire) && !RenderLock::peek() &&
+      (progressDirtySinceMs == 0 || millis() - progressDirtySinceMs >= PROGRESS_SAVE_DEBOUNCE_MS)) {
+    flushPendingProgress();
+  }
+
+  // A position that arrived from another device (while closed, during wake sync,
+  // or during a reading sync window).
   //
-  // Checked once the current page has rendered so the prompt sits over the
-  // book and can be compared against the live local position. Strictly
-  // forward-only: a synced position behind or at the reader's current spot is
-  // silently discarded, and a forward one asks before moving.
-  if (!syncJumpChecked && section && !section->isBuilding() && lastRenderCompleteMs != 0 && !RenderLock::peek()) {
-    syncJumpChecked = true;
+  // Checked once the current page has rendered and re-checked whenever BLE
+  // stages a newer syncjump.bin (tracked in RAM via generation counter, zero
+  // idle SD polling). Strictly forward-only: a synced position behind or at the
+  // reader's current spot is silently discarded, and a forward one asks before
+  // moving.
+  const uint32_t jumpGen = BookProgressSync::syncJumpGeneration();
+  if ((!syncJumpCheckedOnce || jumpGen != lastCheckedSyncJumpGen) && !syncJumpPromptActive &&
+      overlay == Overlay::None && section && !section->isBuilding() && lastRenderCompleteMs != 0 &&
+      !RenderLock::peek()) {
+    syncJumpCheckedOnce = true;
+    lastCheckedSyncJumpGen = jumpGen;
     ProgressFile::SyncJumpRecord jump;
     const std::string cachePath = epub->getCachePath();
     if (ProgressFile::readSyncJump(cachePath, jump)) {
       const int spineCount = epub->getSpineItemsCount();
       const int estPages = section->estimatedTotalPages();
-      const float curChapterFrac =
+      const float curChapterFrac0 =
           (estPages > 0) ? static_cast<float>(section->currentPage) / static_cast<float>(estPages) : 0.0f;
-      const float curPercent = epub->calculateProgress(currentSpineIndex, curChapterFrac);
+      // Match saveProgress() (1-based) so a book's own synced percentage never
+      // appears ahead of the page already open on the reader.
+      const float curChapterFrac1 =
+          (estPages > 0) ? static_cast<float>(section->currentPage + 1) / static_cast<float>(estPages) : 0.0f;
+      const float curPercent = epub->calculateProgress(currentSpineIndex, curChapterFrac1);
+      const float sameChapterTolerance =
+          (estPages > 0) ? std::max(0.01f, 1.0f / static_cast<float>(estPages)) : 0.01f;
 
       const bool hasMatchingSpine = spineCount > 0 && jump.spineCount > 0 &&
                                     static_cast<int>(jump.spineCount) == spineCount &&
@@ -393,7 +414,8 @@ void EpubReaderActivity::loop() {
       if (hasMatchingSpine) {
         const bool spineAhead =
             !hasLocalSavedProgress || static_cast<int>(jump.spineIndex) > currentSpineIndex ||
-            (static_cast<int>(jump.spineIndex) == currentSpineIndex && jump.fraction > curChapterFrac + 0.01f);
+            (static_cast<int>(jump.spineIndex) == currentSpineIndex &&
+             jump.fraction > curChapterFrac0 + sameChapterTolerance);
         targetPercent = (jump.percentBp > 0) ? (static_cast<float>(jump.percentBp) / 10000.0f)
                                              : epub->calculateProgress(static_cast<int>(jump.spineIndex), jump.fraction);
         strictlyForward = spineAhead && (hasLocalSavedProgress ? (targetPercent > curPercent + 0.0005f) : (targetPercent > 0.0f));
@@ -1707,13 +1729,13 @@ void EpubReaderActivity::renderBook() {
     lastRenderCompleteMs = millis();
   }
 
-  if (currentSpineIndex != lastSavedSpineIndex || section->currentPage != lastSavedPage ||
-      section->pageCount != lastSavedPageCount) {
-    if (saveProgress(currentSpineIndex, section->currentPage, section->estimatedTotalPages())) {
-      lastSavedSpineIndex = currentSpineIndex;
-      lastSavedPage = section->currentPage;
-      lastSavedPageCount = section->estimatedTotalPages();
-    }
+  const int totalPages = section->estimatedTotalPages();
+  const int refSpine = progressDirty.load(std::memory_order_acquire) ? pendingSaveSpineIndex : lastSavedSpineIndex;
+  const int refPage = progressDirty.load(std::memory_order_acquire) ? pendingSavePage : lastSavedPage;
+  const int refPageCount = progressDirty.load(std::memory_order_acquire) ? pendingSavePageCount : lastSavedPageCount;
+  if (currentSpineIndex != refSpine || section->currentPage != refPage || totalPages != refPageCount) {
+    const bool immediate = (lastSavedSpineIndex == -1 || currentSpineIndex != lastSavedSpineIndex);
+    scheduleProgressSave(currentSpineIndex, section->currentPage, totalPages, immediate);
   }
 
   showPendingSyncSaveError();
@@ -1818,6 +1840,37 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
   if (saved) BLE_LINK.notePositionChanged();
 #endif
   return saved;
+}
+
+void EpubReaderActivity::scheduleProgressSave(const int spineIndex, const int currentPage, const int pageCount,
+                                              const bool immediate) {
+  pendingSaveSpineIndex = spineIndex;
+  pendingSavePage = currentPage;
+  pendingSavePageCount = pageCount;
+  const unsigned long now = millis();
+  progressDirtySinceMs = immediate ? 0 : (now == 0 ? 1 : now);
+  progressDirty.store(true, std::memory_order_release);
+}
+
+void EpubReaderActivity::flushPendingProgress() {
+  if (!progressDirty.exchange(false, std::memory_order_acq_rel)) return;
+  if (!epub || pendingSaveSpineIndex < 0) return;
+  const int spine = pendingSaveSpineIndex;
+  const int page = pendingSavePage;
+  const int pageCount = pendingSavePageCount;
+  if (spine == lastSavedSpineIndex && page == lastSavedPage && pageCount == lastSavedPageCount) return;
+  if (saveProgress(spine, page, pageCount)) {
+    lastSavedSpineIndex = spine;
+    lastSavedPage = page;
+    lastSavedPageCount = pageCount;
+  }
+}
+
+uint32_t EpubReaderActivity::msUntilNextWork() const {
+  if (!progressDirty.load(std::memory_order_acquire)) return UINT32_MAX;
+  if (progressDirtySinceMs == 0) return 0;
+  const unsigned long elapsed = millis() - progressDirtySinceMs;
+  return elapsed >= PROGRESS_SAVE_DEBOUNCE_MS ? 0 : static_cast<uint32_t>(PROGRESS_SAVE_DEBOUNCE_MS - elapsed);
 }
 
 void EpubReaderActivity::rememberCurrentContentOffset() {

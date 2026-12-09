@@ -98,4 +98,9 @@ struct SpineJump {
 ApplyResult applyProgress(const char* booksRoot, const std::string& relativePath, const std::string& locationHex,
                           uint32_t timestamp, const SpineJump& jump = {}, uint16_t percentBp = 0);
 
+// Monotonic counter incremented whenever applyProgress() writes a syncjump.bin
+// record. Readers compare against their last seen value in RAM to react to
+// live BLE progress syncs without polling the SD card.
+uint32_t syncJumpGeneration();
+
 }  // namespace BookProgressSync

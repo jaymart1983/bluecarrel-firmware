@@ -207,15 +207,16 @@ The Recent Books screen lists the most recently opened books in a chronological 
 ### 3.5 File Transfer Screen
 
 > [!IMPORTANT]
-> **The X4 Pro build has no Wi-Fi, and no File Transfer screen at all.** Nothing
-> on that build needs starting: Bluetooth is on whenever the device is awake, and
-> plugging in a USB cable mounts the SD card by itself. Everything in the rest of
-> this section — the web server, WebDAV, the web settings page, Calibre Wireless,
-> OPDS catalogues, KOReader sync and firmware updates over Wi-Fi — is absent from
-> that build, not hidden. See **[3.5.2 Bluetooth](#352-bluetooth)**,
-> **[3.5.3 USB Drive](#353-usb-drive)** and
-> **[3.5.4 Firmware updates from the SD card](#354-firmware-updates-from-the-sd-card)**,
-> which apply to every build.
+> **The X4 Pro build has no Wi-Fi, and no File Transfer screen at all.** Bluetooth
+> is on whenever the device is awake, and USB Drive is opened on demand from the
+> Control Centre (**USB Drive** tile) while a cable is attached so normal USB
+> charging and `esptool` serial flashing are never interrupted. Everything in the
+> rest of this section — the web server, WebDAV, the web settings page, Calibre
+> Wireless, OPDS catalogues, direct KOReader sync and firmware updates over
+> Wi-Fi — is absent from that build, not hidden. See
+> **[3.5.2 Bluetooth](#352-bluetooth)**, **[3.5.3 USB Drive](#353-usb-drive)**
+> and **[3.5.4 Firmware updates from the SD card](#354-firmware-updates-from-the-sd-card)**,
+> which apply to the X4 Pro build.
 
 The File Transfer screen allows you to upload and manage files on the device. When you enter the screen, choose **Join a Network**, **Calibre Wireless**, or **Create Hotspot**. The reader then starts the web server for the selected mode.
 
@@ -312,18 +313,16 @@ connection.
 
 ### 3.5.3 USB Drive
 
-Plug the reader into a computer while it is awake and it mounts the SD card as a USB drive on its own. There is no
-menu to find. Eject the drive on your computer, or unplug the cable, and the reader restarts back to the home screen.
+Plugging a USB cable into the X4 Pro charges normally and keeps the USB serial port free for `esptool` — it does **not** automatically mount the SD card or interrupt reading.
 
-Two details worth knowing:
+To mount the SD card as a USB drive on your computer:
 
-- **A reader that was asleep or off when you plugged it in does not mount.** It boots normally instead. That is
-  deliberate — it keeps the USB serial console available for flashing firmware with `esptool`, which is the reason
-  most people plug a reader into a computer in the first place. Wake the device first, then plug in, if you want the
-  drive.
-- **A wall charger looks like a computer at first.** The reader mounts, waits about twenty seconds for a computer that
-  is never going to answer, and then restarts to the home screen. Press any button (Power or a side key on the X4 Pro)
-  to skip the wait; a button press also ends USB Drive while a computer is connected.
+1. Plug the awake reader into your computer with a USB-C data cable.
+2. Tap **Power** to open the Control Centre and tap the **USB Drive** tile (it appears only while a USB cable is connected).
+3. Copy files to or from the mounted drive, then eject it on your computer (or unplug the cable, or press any button on the reader) to return cleanly to the home screen.
+
+> [!NOTE]
+> If no computer mounts the drive within about 20 seconds (for example, if you tap **USB Drive** while on a wall charger), the reader takes the SD card back automatically and returns to the home screen.
 
 ### 3.5.4 Firmware updates from the SD card
 
@@ -551,6 +550,9 @@ The Settings screen allows you to configure the device's behavior. There are a f
 
 #### 3.6.5 OPDS Servers (Multiple Libraries)
 
+> [!NOTE]
+> **Wi-Fi builds only (not compiled into X4 Pro).** On the X4 Pro, configure your Calibre-Web Automated server in the **Bluecarrel** Android app (**Settings → Calibre**); the reader's **Store** browses your catalogue over Bluetooth automatically.
+
 CrossPoint supports saving multiple OPDS servers and switching between them when browsing catalogs.
 
 1. Open **Settings -> System -> OPDS Servers**.
@@ -582,6 +584,9 @@ For web-based Wi-Fi network management, see [Web Settings (Wi-Fi + OPDS)](#366-w
 
 #### 3.6.6 Web Settings (Wi-Fi + OPDS)
 
+> [!NOTE]
+> **Wi-Fi builds only (not compiled into X4 Pro).**
+
 While in **File Transfer** mode, the web settings page includes management cards for both **Wi-Fi Networks** and **OPDS Servers**.
 
 1. On device: open **File Transfer** and connect through **Join a Network** or **Create Hotspot**.
@@ -596,6 +601,9 @@ Behavior notes:
 - The web UI can save hidden-network SSIDs, but connecting to hidden networks still depends on the device-side Wi-Fi connection flow.
 
 #### 3.6.7 KOReader Sync Quick Setup
+
+> [!NOTE]
+> **Wi-Fi builds only (not compiled into X4 Pro).** On the X4 Pro, reading positions sync to your Calibre-Web Automated `kosync` endpoint automatically over Bluetooth through the **Bluecarrel** Android app — no reader-side sync setup is required.
 
 CrossPoint can sync reading progress with KOReader-compatible sync servers.
 It also interoperates with KOReader apps/devices when they use the same server and credentials.

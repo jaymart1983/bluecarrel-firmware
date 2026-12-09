@@ -17,11 +17,12 @@ engine and reading experience; see [Credits](#credits).
 
 ## Quick start
 
-1. **Flash this firmware** onto your X4 Pro over USB (see [First install over USB](#first-install-over-usb) below).
-2. **Make sure your microSD card is formatted FAT32** and inserted in the reader (Bluecarrel stores synced EPUBs and its `.crosspoint/` cache on the card).
-3. **Prepare Calibre-Web Automated** with HTTPS, OPDS, and KOReader Sync enabled — see [CWA setup in the Bluecarrel app README](https://github.com/jaymart1983/bluecarrel-app#calibre-web-automated-server-setup).
-4. **Install the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases)**, sign in to your CWA server under **Settings → Calibre**, and tap **Settings → Bluetooth → Pair** while the reader's **Control Centre → Settings** screen is open. Enter the 6-digit passkey shown on the reader.
-5. **Sync books:** Browse your library in the app's **Store** tab and mark books **Offline** — they copy to the reader over Bluetooth automatically, and reading progress syncs back to CWA (`kosync`).
+1. **Install the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases)** (`v1.0.27+`) on your phone.
+2. **Flash this firmware** onto your X4 Pro — either **directly from your Android phone over a USB-C cable** (easiest, no computer needed) or from a computer with `esptool` (recommended if you want a 16 MB backup of stock firmware first). See [First install over USB](#first-install-over-usb) below.
+3. **Make sure your microSD card is formatted FAT32** and inserted in the reader (Bluecarrel stores synced EPUBs and its `.crosspoint/` cache on the card).
+4. **Configure Calibre-Web Automated** with HTTPS, OPDS, and KOReader Sync enabled — see the **[CWA Setup Guide](https://github.com/jaymart1983/bluecarrel-app/blob/main/docs/cwa-setup.md)**, then enter your server URL and login under **More → Calibre** in the app.
+5. **Pair over Bluetooth:** on the reader, tap **Power → Settings**. In the app, tap **More → Bluetooth → Pair** and type the 6-digit passkey shown on the reader.
+6. **Sync books:** browse your library in the app's **Store** tab and mark books **Offline** — they copy to the reader automatically, and reading progress syncs back to CWA (`kosync`).
 
 ## Download
 
@@ -75,9 +76,21 @@ Design: [docs/security-v2.md](./docs/security-v2.md).
 
 ## First install over USB
 
+### Option A: Directly from your Android phone (easiest — no computer required)
+
+If you have the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases) (`v1.0.27+`) and a USB-C **data** cable:
+
+1. In the Bluecarrel app, tap the **X4 Pro** pill in the top bar → **Firmware**.
+2. Wake the X4 Pro and plug it into your phone with a USB-C data cable.
+3. Tap **Flash latest over USB-C** and approve Android's USB permission prompt. The app downloads the latest signed release, flashes the ESP32-S3, and verifies the write with MD5.
+
+*(If you want a 16 MB backup of your reader's stock firmware first so you can revert to stock later, run Option B step 3 on a computer before flashing.)*
+
+### Option B: From a computer with `esptool` (Windows, macOS, Linux)
+
 You need Python 3 (`python3` / `python`) and a USB-C **data** cable (charge-only cables will not show a serial port).
 
-### 1. Install `esptool`
+#### 1. Install `esptool`
 
 ```bash
 pip install esptool
@@ -85,7 +98,7 @@ pip install esptool
 
 *(On Linux, if you get a permission error opening `/dev/ttyACM0`, add your user to the `dialout` group — `sudo usermod -aG dialout "$USER"` — and log out/in, or run with `sudo`.)*
 
-### 2. Connect the X4 Pro and find its serial port
+#### 2. Connect the X4 Pro and find its serial port
 
 Wake the reader and plug it into your computer over USB-C. (The X4 Pro only exposes its USB serial port while awake. On Bluecarrel firmware, plugging in does not auto-mount USB Drive, so the serial port stays ready for flashing.)
 
@@ -95,7 +108,7 @@ Wake the reader and plug it into your computer over USB-C. (The X4 Pro only expo
 | **macOS** | `/dev/cu.usbmodem1101` | Run `ls /dev/cu.usbmodem*` |
 | **Linux** | `/dev/ttyACM0` | Run `ls /dev/ttyACM*` |
 
-### 3. Back up the stock firmware first
+#### 3. Back up the stock firmware first
 
 Save a full 16 MB backup of your reader's flash so you can always return to stock:
 
@@ -105,7 +118,7 @@ python -m esptool --chip esp32s3 --port <port> --baud 921600 read_flash 0 0x1000
 
 *(On macOS/Linux you may need `python3 -m esptool`.)* Keep that file private: it is a copy of your device's flash.
 
-### 4. Flash the full Bluecarrel release image
+#### 4. Flash the full Bluecarrel release image
 
 Download `bluecarrel-x4pro-<version>-full.bin` from the [latest release](https://github.com/jaymart1983/bluecarrel-firmware/releases/latest) and flash it starting at `0x0`:
 

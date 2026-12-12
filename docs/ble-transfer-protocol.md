@@ -1334,3 +1334,19 @@ USB_PAIR:{"ble_addr":"AA:BB:CC:DD:EE:FF","device_id":"...","name":"Bluecarrel","
 If BLE is unavailable (or USB Drive owns the card), the reader replies `USB_PAIR_ERR:ble_unavailable`. No secret
 crosses USB: the companion app uses `ble_addr` to connect directly without scanning and completes normal Security v2
 LE Secure Connections passkey bonding + `pair` + `hello`.
+
+## Readium LCP license handoff (`lcp_license`)
+
+When the `about` response includes `"lcp"` in `features`, an authenticated companion app may send the decrypted Readium
+LCP (ISO/IEC 23078-2) content key for an encrypted EPUB over the Security v2 BLE control channel:
+
+```json
+{"op":"lcp_license","name":"MyBook.epub","license_id":"uuid","content_key":"<64-char hex>","rights_start":0,"rights_end":0,"status":"active"}
+```
+
+- `content_key` is stored in ESP32 NVS (`lcpkeys` namespace) keyed by the filename's SHA-256 prefix — never written as
+  plaintext on the SD card.
+- Sending `"status":"revoked"` (or deleting the book via `delete_book`) immediately deletes the key from NVS.
+- When opening an LCP-encrypted EPUB (`META-INF/encryption.xml` referencing `xmlenc#aes256-cbc`), the reader verifies
+  the stored license and `rights_start`/`rights_end` against `HalClock` and decrypts chapters in RAM only.
+

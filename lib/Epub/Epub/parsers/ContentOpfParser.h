@@ -36,6 +36,7 @@ class ContentOpfParser final : public Print {
   // The dc:identifier being read and how strongly its attributes mark it as
   // Calibre's (3 opf:scheme="calibre", 2 id="calibre_id", 1 id="uuid_id").
   std::string identifierText;
+  std::string identifierScheme;
   int identifierRank = 0;
   int calibreUuidRank = 0;
 
@@ -68,6 +69,9 @@ class ContentOpfParser final : public Print {
   std::string language;
   // Calibre's book UUID from a dc:identifier, empty when the OPF has none.
   std::string calibreUuid;
+  // Stable commercial book identifiers from dc:identifier (ASIN preferred, then ISBN).
+  std::string bookAsin;
+  std::string bookIsbn;
   std::string tocNcxPath;
   std::string tocNavPath;  // EPUB 3 nav document path
   std::string coverItemHref;

@@ -195,20 +195,22 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
 
   if (self->state == IN_METADATA && xmlLocalNameEquals(name, "identifier")) {
     int rank = 0;
+    self->identifierScheme.clear();
     for (int i = 0; atts[i]; i += 2) {
-      if (xmlLocalNameEquals(atts[i], "scheme") && equalsIgnoreCase(atts[i + 1], "calibre")) {
-        rank = std::max(rank, 3);
+      if (xmlLocalNameEquals(atts[i], "scheme")) {
+        self->identifierScheme = atts[i + 1];
+        if (equalsIgnoreCase(atts[i + 1], "calibre")) {
+          rank = std::max(rank, 3);
+        }
       } else if (strcmp(atts[i], "id") == 0 && strcmp(atts[i + 1], "calibre_id") == 0) {
         rank = std::max(rank, 2);
       } else if (strcmp(atts[i], "id") == 0 && strcmp(atts[i + 1], "uuid_id") == 0) {
         rank = std::max(rank, 1);
       }
     }
-    if (rank > self->calibreUuidRank) {
-      self->identifierRank = rank;
-      self->identifierText.clear();
-      self->state = IN_BOOK_IDENTIFIER;
-    }
+    self->identifierRank = rank;
+    self->identifierText.clear();
+    self->state = IN_BOOK_IDENTIFIER;
     return;
   }
 
@@ -449,12 +451,48 @@ void XMLCALL ContentOpfParser::endElement(void* userData, const XML_Char* name) 
   }
 
   if (self->state == IN_BOOK_IDENTIFIER && xmlLocalNameEquals(name, "identifier")) {
-    std::string uuid = calibreUuidFrom(self->identifierText);
-    if (!uuid.empty()) {
-      self->calibreUuid = std::move(uuid);
-      self->calibreUuidRank = self->identifierRank;
+    if (self->identifierRank > self->calibreUuidRank) {
+      std::string uuid = calibreUuidFrom(self->identifierText);
+      if (!uuid.empty()) {
+        self->calibreUuid = std::move(uuid);
+        self->calibreUuidRank = self->identifierRank;
+      }
+    }
+    // Extract ASIN / ISBN for canonical progress tracking.
+    std::string raw = self->identifierText;
+    while (!raw.empty() && isspace(static_cast<unsigned char>(raw.front()))) raw.erase(raw.begin());
+    while (!raw.empty() && isspace(static_cast<unsigned char>(raw.back()))) raw.pop_back();
+    std::string schemeLower = self->identifierScheme;
+    for (char& c : schemeLower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    std::string rawLower = raw;
+    for (char& c : rawLower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+
+    const bool isAsinScheme = schemeLower == "amazon" || schemeLower == "asin" || schemeLower == "mobi-asin" ||
+                              schemeLower.rfind("amazon_", 0) == 0;
+    const bool isAsinPrefix = rawLower.rfind("amazon:", 0) == 0 || rawLower.rfind("asin:", 0) == 0;
+    if (self->bookAsin.empty() && (isAsinScheme || isAsinPrefix)) {
+      std::string val = raw;
+      const size_t colon = val.rfind(':');
+      if (colon != std::string::npos) val = val.substr(colon + 1);
+      std::string clean;
+      for (char c : val) {
+        if (isalnum(static_cast<unsigned char>(c))) clean.push_back(static_cast<char>(toupper(static_cast<unsigned char>(c))));
+      }
+      if (clean.size() == 10) self->bookAsin = std::move(clean);
+    } else if (self->bookIsbn.empty() &&
+               (schemeLower == "isbn" || schemeLower == "isbn13" || rawLower.rfind("urn:isbn:", 0) == 0 ||
+                rawLower.rfind("isbn:", 0) == 0)) {
+      std::string val = raw;
+      const size_t colon = val.rfind(':');
+      if (colon != std::string::npos) val = val.substr(colon + 1);
+      std::string clean;
+      for (char c : val) {
+        if (isalnum(static_cast<unsigned char>(c))) clean.push_back(static_cast<char>(toupper(static_cast<unsigned char>(c))));
+      }
+      if (clean.size() == 13 || clean.size() == 10) self->bookIsbn = std::move(clean);
     }
     self->identifierText.clear();
+    self->identifierScheme.clear();
     self->state = IN_METADATA;
     return;
   }

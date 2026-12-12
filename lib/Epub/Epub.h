@@ -11,6 +11,7 @@
 #include "Epub/css/CssParser.h"
 
 class ZipFile;
+class LcpManifest;
 
 class Epub {
   // the ncx file (EPUB 2)
@@ -29,6 +30,8 @@ class Epub {
   std::unique_ptr<CssParser> cssParser;
   // CSS files
   std::vector<std::string> cssFiles;
+  // Non-null only for Readium LCP encrypted EPUBs.
+  std::unique_ptr<LcpManifest> lcpManifest;
 
   bool findContentOpfFile(std::string* contentOpfFile) const;
   bool parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, bool writeSpineEntries = true);
@@ -41,12 +44,14 @@ class Epub {
   // Beside book.bin in the cache directory: the Calibre book UUID from the OPF,
   // as plain text, written when the OPF is parsed and the book has one.
   static constexpr const char* CALIBRE_UUID_FILE = "/calibre_uuid.txt";
+  // Canonical ASIN or ISBN extracted from dc:identifier, when present.
+  static constexpr const char* BOOK_ID_FILE = "/book_id.txt";
 
   explicit Epub(std::string filepath, const std::string& cacheDir) : filepath(std::move(filepath)) {
     // create a cache key based on the filepath
     cachePath = cacheDir + "/epub_" + std::to_string(std::hash<std::string>{}(this->filepath));
   }
-  ~Epub() = default;
+  ~Epub();
   std::string& getBasePath() { return contentBasePath; }
   bool load(bool buildIfMissing = true, bool skipLoadingCss = false);
   bool clearCache() const;

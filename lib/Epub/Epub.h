@@ -8,10 +8,10 @@
 #include <vector>
 
 #include "Epub/BookMetadataCache.h"
+#include "Epub/LcpSupport.h"
 #include "Epub/css/CssParser.h"
 
 class ZipFile;
-class LcpManifest;
 
 class Epub {
   // the ncx file (EPUB 2)

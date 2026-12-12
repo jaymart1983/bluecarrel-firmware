@@ -226,6 +226,9 @@ class EpubReaderActivity final : public ReaderActivity {
   // to be noticed here rather than assumed away.
   uint8_t appliedOrientation = 0;
 
+  std::string decryptedTempEpubPath;
+  void cleanupDecryptedTempEpub();
+
   bool loadBook() override;
   std::string getBookTitle() const override { return epub ? epub->getTitle() : ""; }
   std::string getBookAuthor() const override { return epub ? epub->getAuthor() : ""; }
@@ -238,6 +241,7 @@ class EpubReaderActivity final : public ReaderActivity {
       : ReaderActivity("EpubReader", renderer, mappedInput, std::move(bookPath)) {}
   ~EpubReaderActivity() override;
 
+  void onExit() override;
   void loop() override;
 
   bool pageTurn(bool isForward) override;

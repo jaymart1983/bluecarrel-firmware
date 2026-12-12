@@ -206,7 +206,7 @@ Uploads use `start_put`, binary frames on `data-in`, then `commit`.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `kind` | string | Upload kind, below. Required. |
-| `name` | string | File name for `book` (`.epub`), `bmp` (`.bmp`) and `firmware` (`.bin`). No path separators or traversal. |
+| `name` | string | File name for `book` (`.epub` or `.bce`), `bmp` (`.bmp`) and `firmware` (`.bin`). No path separators or traversal. |
 | `size` | number | Total bytes. Required. |
 | `sha256` | string | 64 hex characters over the whole payload. Required. |
 | `replace` | bool | `book` only. `true` overwrites an existing `/Books/<name>`; without it an existing file is refused as `exists`. Replacing the book that is open on screen is refused as `book open`. Default `false`. |
@@ -220,7 +220,7 @@ Uploads use `start_put`, binary frames on `data-in`, then `commit`.
 
 Supported upload kinds:
 
-- `book`: `.epub` saved under `/Books`
+- `book`: `.epub` or `.bce` saved under `/Books`
 - `bmp`: `.bmp` saved under `/Pictures`
 - `firmware`: `.bin` **dropped into the watched folder** — see [Firmware updates](#firmware-updates). Requires
   `version` and `signature`; without a well-formed pair `start_put` fails with `signature required`. It is validated on
@@ -389,7 +389,7 @@ It advertises support as `book_position` in the `features` list of the [`about`]
 {"op":"delete_book","name":"Dune.epub","close":true}
 ```
 
-Deletes one book from `/Books`. `name` follows the `book` upload rule: a bare `.epub` file name, no folders, no
+Deletes one book from `/Books`. `name` follows the `book` upload rule: a bare `.epub` or `.bce` file name, no folders, no
 wildcards. Like every other op it requires `hello` first.
 
 - On success `status` reports `state: "saved"`. A book that is already absent also reports `saved`.
@@ -410,7 +410,7 @@ Sends `/Books/<name>` byte for byte through the ordinary frame/ack path, so `off
 behave as for every other download and an interrupted download resumes at an aligned `offset`. `status` reports
 `kind: "book"`, `size`, `sent`, and `name` once `state` is `sent`. Like every other op it requires `hello` first.
 
-- `name` follows the `delete_book` rule: a bare `.epub` file name, no folders.
+- `name` follows the `delete_book` rule: a bare `.epub` or `.bce` file name, no folders.
 - It works while that book is open on screen; the file is only read.
 - A `delete_book` for the same book stops the download before deleting.
 - Errors: `unsafe book filename`, `not found`, plus the download errors every kind has.
@@ -443,7 +443,7 @@ Support is advertised as `dark_mode` in the `features` list of the [`about`](#ab
 ```json
 {"firmware_version":"20260913.1914","running_partition":"app1","update_staged":true,
  "install_at_sleep":true,"staged_version":"20260914.0800","download_chunk_max":490,"dark_mode":false,
- "device_name":"Bluecarrel","l2cap":{"psm":128,"mtu":4096},
+ "device_name":"Bluecarrel","device_pubkey":"04…","l2cap":{"psm":128,"mtu":4096},
  "link":{"interval_ms":7.5,"latency":0,"timeout_ms":4000,"tx_octets":251,"rx_octets":251,"dl_reported":true,"phy":"2M",
   "requested":{"min_ms":7.5,"max_ms":7.5,"result":"accepted"}},
  "last_upload":{"kind":"firmware","bytes":4677152,"ms":135800,"frames":9430,"min_msys_free":9,"min_acl_free":6,
@@ -456,7 +456,7 @@ Support is advertised as `dark_mode` in the `features` list of the [`about`](#ab
   "window_s":60,"panel_wait_ms":41000,"panel_waits":96},
  "duty":{"interval_ms":900000,"window_ms":25000,"syncs_at_sleep":true},
  "features":["book_position","download_window","dark_mode","book_uuid","book_download","pair_prompt",
-  "ble_duty_cycle"]}
+  "ble_duty_cycle","lcp","bce_v1","pagebook"]}
 ```
 
 | Field | Type | Meaning |
@@ -469,12 +469,13 @@ Support is advertised as `dark_mode` in the `features` list of the [`about`](#ab
 | `download_chunk_max` | integer | The largest `start_get` `chunk_size` this firmware accepts (`490`). Absent on older firmware, which accepts at most `160`. See [Download frames and acknowledgement](#download-frames-and-acknowledgement). |
 | `dark_mode` | bool | `true` while the reader draws inverted (dark mode). Set with [`set_dark_mode`](#set_dark_mode). Absent on older firmware. |
 | `device_name` | string | The name the reader advertises: its `deviceName` setting, or `Bluecarrel` when that is blank. Absent on older firmware. |
+| `device_pubkey` | string | 130-character lowercase hex uncompressed NIST P-256 public key (`04 \|\| X \|\| Y`) for encrypting BCE1 (`.bce`) books bound to this device. The matching 32-byte private scalar lives only in NVS (`bcekey`). Absent on older firmware. |
 | `l2cap` | object | The [L2CAP channel](#the-l2cap-channel): `psm` (128) and `mtu` (the 4096-byte SDU size). Present only when the channel's server is actually registered, so a client must not open a channel without it. Absent on older firmware. |
 | `link` | object | The connection as it is now; absent when no phone is connected. See [`link`](#link-and-last_upload). |
 | `last_upload` | object | Measurements of the last `book`, `bmp` or `firmware` upload since boot. Absent before one. See [`last_upload`](#link-and-last_upload). |
 | `power` | object | Where the awake time went since this wake. See [`power`](#power). Absent on older firmware. |
 | `duty` | object | The [Bluetooth duty cycle](#bluetooth-duty-cycle): `interval_ms` between sync windows while a book is open (five minutes), `window_ms` that each window stays open, and `syncs_at_sleep` (the reader opens one more window as it is put down). Absent on older firmware, which keeps the radio up the whole time. |
-| `features` | array of strings | Protocol features beyond the upload and download kinds. `book_position`: a `book` upload accepts `position` (see [Opening position](#opening-position)). `download_window`: `start_get` accepts `window` and `get_ack` is cumulative (see [Download frames and acknowledgement](#download-frames-and-acknowledgement)). `dark_mode`: the `set_dark_mode` op is supported and `dark_mode` is reported here. `book_uuid`: `start_put` for `book` and `book_meta` accept `calibre_uuid`, and `library` reports it. `book_download`: the `book` download kind (see [`book` download](#book-download)). `pair_prompt`: a closed-window `pair` asks on the reader (see [Pair prompt](#pair-prompt)). `ble_duty_cycle`: the reader parks its radio between sync windows while a book is open, and reports the schedule in `duty` (see [Bluetooth duty cycle](#bluetooth-duty-cycle)). `l2cap_coc`: `start_put` and `start_get` accept `"transport":"l2cap"` and the `l2cap` object above says where (see [The L2CAP channel](#the-l2cap-channel)). Absent on older firmware. |
+| `features` | array of strings | Protocol features beyond the upload and download kinds. `book_position`: a `book` upload accepts `position` (see [Opening position](#opening-position)). `download_window`: `start_get` accepts `window` and `get_ack` is cumulative (see [Download frames and acknowledgement](#download-frames-and-acknowledgement)). `dark_mode`: the `set_dark_mode` op is supported and `dark_mode` is reported here. `book_uuid`: `start_put` for `book` and `book_meta` accept `calibre_uuid`, and `library` reports it. `book_download`: the `book` download kind (see [`book` download](#book-download)). `pair_prompt`: a closed-window `pair` asks on the reader (see [Pair prompt](#pair-prompt)). `ble_duty_cycle`: the reader parks its radio between sync windows while a book is open, and reports the schedule in `duty` (see [Bluetooth duty cycle](#bluetooth-duty-cycle)). `lcp`: Readium LCP license handoff via `lcp_license`. `bce_v1`: device-bound BCE1 encrypted book containers (`.bce`, both EPUB and pagebook payloads) using `device_pubkey`. `pagebook`: 1-bit fixed-page BCE1 pagebook rendering. `l2cap_coc`: `start_put` and `start_get` accept `"transport":"l2cap"` and the `l2cap` object above says where (see [The L2CAP channel](#the-l2cap-channel)). Absent on older firmware. |
 
 `about` is not listed in `download_kinds`.
 
@@ -711,18 +712,20 @@ The payload is a JSON array, one object per book:
 | `location` | string | The saved position, exactly as the device stores it, hex-encoded. Absent for a book that was never opened. This is the field to sync on. |
 | `timestamp` | number | UTC epoch seconds at which `location` was saved. **Absent means unknown**, not `0`. |
 | `calibre_uuid` | string | The Calibre book UUID. From the book's sidecar (`calibre_uuid` on a `book` or `book_meta` upload) when it has one; otherwise from the EPUB's OPF identifier, only if the reader already indexed the book with this firmware (see below). Absent when unknown. |
+| `pageCount` | number | Total page count for fixed-page formats such as BCE1 pagebooks (`.bce`, `payloadType == 1`), read directly from the header. Absent for reflowable books. |
 | `fromApp` | bool | The book has a metadata sidecar, i.e. it arrived from the app. |
 | `lastRead` | number | **Never emitted by this firmware.** Use `timestamp`. See below. |
 
 Notes on the fields:
 
-- Books are the formats the reader can open: `.epub`, `.xtc`/`.xtch`, `.txt`, `.md`. Sub-folders of `/Books` are walked
+- Books are the formats the reader can open: `.epub`, `.bce`, `.xtc`/`.xtch`, `.txt`, `.md`. Sub-folders of `/Books` are walked
   to a depth of four; dot-entries are skipped. Entries are ordered per folder the way the file browser orders them.
 - `title`/`author` come from the per-book metadata cache the reader writes the first time a book is opened, not from
   the recents list, so every book on the card is covered rather than only the ten most recent. A book that has never
   been opened has no EPUB metadata cached and lists under its filename with an empty author; the reader deliberately
-  does not index books to answer this request. XTC books carry metadata in the file header, so they list correctly
-  even before first open. `.txt`/`.md` have no embedded metadata at all and always list under their filename.
+  does not index books to answer this request. XTC and BCE1 (`.bce`) books carry metadata in the file header, so they
+  list correctly even before first open (without unwrapping keys or reading chunks). `.txt`/`.md` have no embedded
+  metadata at all and always list under their filename.
 - `percent` is derived from the book's saved position, using the same mapping the reader and the KOReader sync path
   use. `.txt`/`.md` books always report `0`: their saved position is a page index whose page count depends on the
   current font, margins, and viewport, and none of that is recorded on disk, so no percentage can be recovered.
@@ -1349,4 +1352,23 @@ LCP (ISO/IEC 23078-2) content key for an encrypted EPUB over the Security v2 BLE
 - Sending `"status":"revoked"` (or deleting the book via `delete_book`) immediately deletes the key from NVS.
 - When opening an LCP-encrypted EPUB (`META-INF/encryption.xml` referencing `xmlenc#aes256-cbc`), the reader verifies
   the stored license and `rights_start`/`rights_end` against `HalClock` and decrypts chapters in RAM only.
+
+## Bluecarrel Encrypted Books (`bce_v1` / `pagebook`)
+
+When the `about` response includes `"bce_v1"` in `features` and provides `device_pubkey` (a 130-character lowercase hex
+uncompressed NIST P-256 public key `04 || X || Y`), an authenticated companion app may upload device-bound encrypted
+`.bce` books via `start_put` with `kind: "book"` (including `"replace": true`), manage them with `delete_book` and
+`book_meta`, and download them via `start_get` with `kind: "book"`.
+
+- The device's 32-byte P-256 private scalar is generated once on-device and kept in ESP32 NVS (`bcekey` namespace, key
+  `priv`), never written to the SD card.
+- Each `.bce` file uses the BCE1 container format (ECDH P-256 + SHA-256 key wrap + AES-256-GCM wrapped book key +
+  authenticated per-chunk AES-256-GCM with optional RFC 1950 zlib compression) and carries either:
+  - `payloadType = 1` (`pagebook`, advertised as `"pagebook"` in `features`): 1-bit row-major MSB-first page bitmaps
+    (`1 = white`, `0 = black`), decrypted and rendered page-by-page in RAM.
+  - `payloadType = 2` (`epub`): chunked EPUB archive decrypted to a session-scoped cache file on open and deleted on
+    reader exit, deep sleep, and boot.
+- `library` reads `title`, `author`, and (for `pagebook`) `pageCount` directly from the BCE1 header without unwrapping
+  keys or reading chunks.
+
 

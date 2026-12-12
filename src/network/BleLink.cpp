@@ -34,6 +34,7 @@
 #include <utility>
 
 #include "BleDutyCycle.h"
+#include "BceKeyStore.h"
 #include "BleTrustedHostStore.h"
 #include "BuildStamp.h"
 #include "CrossPointSettings.h"
@@ -183,7 +184,7 @@ constexpr const char* CATALOG_PART_PATH = "/.crosspoint/store/catalog.bin.part";
 constexpr const char* CATALOG_PATH = "/.crosspoint/store/catalog.bin";
 constexpr const char* CATALOG_NAME = "catalog.bin";
 constexpr size_t MIN_BLE_FIRMWARE_BYTES = 64UL * 1024UL;
-constexpr size_t MAX_BLE_BOOK_BYTES = 32UL * 1024UL * 1024UL;
+constexpr size_t MAX_BLE_BOOK_BYTES = 64UL * 1024UL * 1024UL;
 constexpr size_t MAX_BLE_BMP_BYTES = 8UL * 1024UL * 1024UL;
 // ~120 bytes per entry, so this is a shelf of a few thousand books with room to
 // spare, and still a bounded amount of SD scratch.
@@ -286,6 +287,7 @@ constexpr size_t BLE_UPLOAD_ACK_BYTES_MAX_L2CAP = 256UL * 1024UL;
 constexpr size_t MAX_QUEUED_BLE_EVENTS = 192;
 constexpr size_t MAX_QUEUED_BLE_EVENT_BYTES = 32UL * 1024UL;
 constexpr size_t EPUB_SUFFIX_LEN = 5;
+constexpr size_t BCE_SUFFIX_LEN = 4;
 constexpr size_t BMP_SUFFIX_LEN = 4;
 constexpr size_t BIN_SUFFIX_LEN = 4;
 // A GATT notification carries at most ATT_MTU-3 bytes, and the peer decides the
@@ -489,7 +491,8 @@ std::string sanitizeHostName(std::string value) {
 }
 
 bool isSafeBleBookName(const std::string& value) {
-  return isSafeBleFileName(value) && endsWithSuffix(value, ".epub", EPUB_SUFFIX_LEN);
+  return isSafeBleFileName(value) &&
+         (endsWithSuffix(value, ".epub", EPUB_SUFFIX_LEN) || endsWithSuffix(value, ".bce", BCE_SUFFIX_LEN));
 }
 
 bool isSafeBleBmpName(const std::string& value) {
@@ -1482,6 +1485,7 @@ void BleLink::begin() {
     setError("Could not start BLE");
     return;
   }
+  BCE_KEYS.load();
 
   LOG_INF("BLE", "advertising as '%s' (paired: %s)", SETTINGS.effectiveDeviceName(),
           BLE_TRUSTED_HOSTS.hasHosts() ? "yes" : "no");
@@ -2404,7 +2408,7 @@ void BleLink::onControlWrite(const std::string& value) {
     //
     // Destructive, so it is narrow by construction: one file, by name, under
     // /Books, with the same name rule an upload has to satisfy (no separators,
-    // no traversal, .epub only). There is no recursive form and no wildcard.
+    // no traversal, .epub or .bce). There is no recursive form and no wildcard.
     const std::string name = doc["name"] | "";
     if (!isSafeBleBookName(name)) {
       setError("unsafe book filename");
@@ -3981,6 +3985,7 @@ void BleLink::startAboutDownload(const size_t offset, const size_t chunkSize) {
     }
     doc["dark_mode"] = SETTINGS.screenInverted != 0;
     doc["device_name"] = SETTINGS.effectiveDeviceName();
+    if (BCE_KEYS.isReady()) doc["device_pubkey"] = BCE_KEYS.publicKeyHex();
     // Transfer measurements: the link in force and the last payload upload.
     LinkParams link;
     LinkRequest request;
@@ -4078,6 +4083,8 @@ void BleLink::startAboutDownload(const size_t offset, const size_t chunkSize) {
     features.add("pair_prompt");
     features.add("ble_duty_cycle");
     features.add("lcp");
+    features.add("bce_v1");
+    features.add("pagebook");
     if (l2capServerUp()) features.add("l2cap_coc");
     // The duty cycle, so the app can tell "parked between sync windows" from
     // "the reader is gone" and say so rather than reporting an error. Read on

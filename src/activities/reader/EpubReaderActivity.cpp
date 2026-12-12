@@ -22,6 +22,7 @@
 
 #include "../../util/BookProgressSync.h"
 #include "../../util/BookmarkFile.h"
+#include "BceContainer.h"
 #include "BookmarkEntry.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
@@ -139,8 +140,8 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
     return;
   }
 
-  const std::string newCachePath = "/.crosspoint/epub_" + std::to_string(std::hash<std::string>{}(dstPath));
-  if (!oldCachePath.empty() && Storage.exists(oldCachePath.c_str())) {
+  const std::string newCachePath = BookProgressSync::cachePathForBook(dstPath);
+  if (!oldCachePath.empty() && !newCachePath.empty() && Storage.exists(oldCachePath.c_str())) {
     if (!Storage.rename(oldCachePath.c_str(), newCachePath.c_str())) {
       LOG_ERR("ERS", "Failed to rename cache dir %s -> %s (non-fatal)", oldCachePath.c_str(), newCachePath.c_str());
     }
@@ -164,6 +165,24 @@ StrId orientationLabelFor(const uint8_t orientation) {
 
 }  // namespace
 
+void EpubReaderActivity::cleanupDecryptedTempEpub() {
+  if (!decryptedTempEpubPath.empty()) {
+    if (Storage.exists(decryptedTempEpubPath.c_str())) {
+      Storage.remove(decryptedTempEpubPath.c_str());
+    }
+    decryptedTempEpubPath.clear();
+  }
+}
+
+void EpubReaderActivity::onExit() {
+  ReaderActivity::onExit();
+  ImageBlock::setExtractor(nullptr, nullptr);
+  flushPendingProgress();
+  section.reset();
+  epub.reset();
+  cleanupDecryptedTempEpub();
+}
+
 EpubReaderActivity::~EpubReaderActivity() {
   ImageBlock::setExtractor(nullptr, nullptr);
   if (syncJumpPromptActive) {
@@ -183,20 +202,35 @@ EpubReaderActivity::~EpubReaderActivity() {
 
   section.reset();
   if (pendingReadFolderMove && epub) {
-    const std::string srcPath = epub->getPath();
+    const std::string srcPath = bookPath;
     const std::string oldCachePath = epub->getCachePath();
     const std::string dstPath = buildReadFolderDestination(srcPath);
     epub.reset();
+    cleanupDecryptedTempEpub();
     moveFinishedBookToReadFolder(srcPath, dstPath, oldCachePath);
   } else {
     epub.reset();
+    cleanupDecryptedTempEpub();
   }
 }
 
 bool EpubReaderActivity::loadBook() {
-  auto loadedEpub = makeUniqueNoThrow<Epub>(bookPath, "/.crosspoint");
+  std::string sourcePath = bookPath;
+  std::string explicitCachePath;
+  if (FsHelpers::hasBceExtension(bookPath)) {
+    GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+    if (!BceContainer::decryptEpubToCache(bookPath, decryptedTempEpubPath)) {
+      LOG_ERR("ERS", "Failed to decrypt BCE EPUB: %s", bookPath.c_str());
+      return false;
+    }
+    sourcePath = decryptedTempEpubPath;
+    explicitCachePath = BceContainer::cachePathFor(bookPath, "/.crosspoint");
+  }
+
+  auto loadedEpub = makeUniqueNoThrow<Epub>(sourcePath, "/.crosspoint", explicitCachePath);
   if (!loadedEpub) {
     LOG_ERR("ERS", "Failed to allocate EPUB object");
+    cleanupDecryptedTempEpub();
     return false;
   }
 
@@ -213,6 +247,8 @@ bool EpubReaderActivity::loadBook() {
   }
   if (!loaded) {
     LOG_ERR("ERS", "Failed to load EPUB");
+    loadedEpub.reset();
+    cleanupDecryptedTempEpub();
     return false;
   }
   epub = std::move(loadedEpub);
@@ -608,15 +644,15 @@ void EpubReaderActivity::loop() {
 
   if (SETTINGS.removeReadBooksFromRecents) {
     if (atEndOfBook && !recentsEntryRemoved) {
-      recentsEntryRemoved = RECENT_BOOKS.removeByPath(epub->getPath());
+      recentsEntryRemoved = RECENT_BOOKS.removeByPath(bookPath);
     } else if (!atEndOfBook && recentsEntryRemoved) {
-      RECENT_BOOKS.addBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), epub->getThumbBmpPath());
+      RECENT_BOOKS.addBook(bookPath, epub->getTitle(), epub->getAuthor(), epub->getThumbBmpPath());
       recentsEntryRemoved = false;
     }
   }
 
   if (atEndOfBook) {
-    pendingReadFolderMove = SETTINGS.moveFinishedToReadFolder && !isInReadFolder(epub->getPath());
+    pendingReadFolderMove = SETTINGS.moveFinishedToReadFolder && !isInReadFolder(bookPath);
   } else {
     pendingReadFolderMove = false;
   }
@@ -1196,7 +1232,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
     }
     case EpubReaderMenuActivity::MenuAction::BOOKMARKS: {
       startActivityForResult(
-          std::make_unique<EpubReaderBookmarksActivity>(renderer, mappedInput, epub, epub->getPath()),
+          std::make_unique<EpubReaderBookmarksActivity>(renderer, mappedInput, epub, bookPath),
           progressChangeResultHandler);
       break;
     }
@@ -2910,7 +2946,7 @@ void EpubReaderActivity::loadCachedBookmarks() {
     return;
   }
 
-  BookmarkFile::load(epub->getPath(), cachedBookmarks);
+  BookmarkFile::load(bookPath, cachedBookmarks);
   updateBookmarkFlag();
 }
 
@@ -2964,7 +3000,7 @@ void EpubReaderActivity::addBookmark() {
     currentPageBookmarked = true;
   }
 
-  if (!BookmarkFile::save(epub->getPath(), cachedBookmarks)) {
+  if (!BookmarkFile::save(bookPath, cachedBookmarks)) {
     LOG_ERR("ERS", "Failed to save bookmarks");
   }
   requestUpdate();

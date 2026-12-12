@@ -47,9 +47,13 @@ class Epub {
   // Canonical ASIN or ISBN extracted from dc:identifier, when present.
   static constexpr const char* BOOK_ID_FILE = "/book_id.txt";
 
-  explicit Epub(std::string filepath, const std::string& cacheDir) : filepath(std::move(filepath)) {
-    // create a cache key based on the filepath
-    cachePath = cacheDir + "/epub_" + std::to_string(std::hash<std::string>{}(this->filepath));
+  explicit Epub(std::string filepath, const std::string& cacheDir, std::string explicitCachePath = {})
+      : filepath(std::move(filepath)) {
+    if (!explicitCachePath.empty()) {
+      cachePath = std::move(explicitCachePath);
+    } else {
+      cachePath = cacheDir + "/epub_" + std::to_string(std::hash<std::string>{}(this->filepath));
+    }
   }
   ~Epub();
   std::string& getBasePath() { return contentBasePath; }

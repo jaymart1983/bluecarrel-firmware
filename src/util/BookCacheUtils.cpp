@@ -6,6 +6,8 @@
 #include <Txt.h>
 #include <Xtc.h>
 
+#include "BceContainer.h"
+
 bool isBookCacheDirectoryName(const char* name) {
   if (!name) {
     return false;
@@ -14,10 +16,12 @@ bool isBookCacheDirectoryName(const char* name) {
   constexpr char EPUB_PREFIX[] = "epub_";
   constexpr char TXT_PREFIX[] = "txt_";
   constexpr char XTC_PREFIX[] = "xtc_";
+  constexpr char BCE_PREFIX[] = "bce_";
 
   return strncmp(name, EPUB_PREFIX, std::size(EPUB_PREFIX) - 1) == 0 ||
          strncmp(name, TXT_PREFIX, std::size(TXT_PREFIX) - 1) == 0 ||
-         strncmp(name, XTC_PREFIX, std::size(XTC_PREFIX) - 1) == 0;
+         strncmp(name, XTC_PREFIX, std::size(XTC_PREFIX) - 1) == 0 ||
+         strncmp(name, BCE_PREFIX, std::size(BCE_PREFIX) - 1) == 0;
 }
 
 void clearBookCache(const std::string& path) {
@@ -25,6 +29,8 @@ void clearBookCache(const std::string& path) {
     Epub(path, "/.crosspoint").clearCache();
   } else if (FsHelpers::hasXtcExtension(path)) {
     Xtc(path, "/.crosspoint").clearCache();
+  } else if (FsHelpers::hasBceExtension(path)) {
+    BceContainer::clearCache(path, "/.crosspoint");
   } else if (FsHelpers::hasTxtExtension(path)) {
     Txt(path, "/.crosspoint").clearCache();
   } else {

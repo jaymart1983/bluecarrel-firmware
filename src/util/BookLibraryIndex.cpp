@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "BceContainer.h"
 #include "BookProgressSync.h"
 #include "ProgressMapper.h"
 #include "TaskWatchdog.h"
@@ -51,8 +52,8 @@ constexpr size_t MAX_DIR_DEPTH = 4;
 // NextBookFinder's: a "book" is something the reader can actually open, so
 // covers and stray .bmp files stay out of the listing.
 bool isSupportedBookFile(const std::string_view name) {
-  return FsHelpers::hasEpubExtension(name) || FsHelpers::hasXtcExtension(name) || FsHelpers::hasTxtExtension(name) ||
-         FsHelpers::hasMarkdownExtension(name);
+  return FsHelpers::hasEpubExtension(name) || FsHelpers::hasXtcExtension(name) || FsHelpers::hasBceExtension(name) ||
+         FsHelpers::hasTxtExtension(name) || FsHelpers::hasMarkdownExtension(name);
 }
 
 struct BookEntry {
@@ -83,6 +84,9 @@ struct BookInfo {
   // Calibre's book UUID: the sidecar's, else the one the book's own OPF gave when
   // it was indexed. Empty when neither is on the card.
   std::string calibreUuid;
+  // Page count for fixed-page formats such as BCE1 pagebooks.
+  uint32_t pageCount = 0;
+  bool hasPageCount = false;
 };
 
 // The UUID Epub::parseContentOpf() left in the book's cache directory. One
@@ -232,6 +236,47 @@ BookInfo describeBook(const std::string& path, const std::string& fileName, cons
         info.percent = static_cast<float>(xtc.calculateProgress(page)) / 100.0f;
       }
     }
+  } else if (FsHelpers::hasBceExtension(fileName)) {
+    std::string metaTitle;
+    std::string metaAuthor;
+    std::string metaUuid;
+    {
+      const std::string metaPath = std::string(BOOK_META_DIR) + "/" + fileName + ".json";
+      HalFile meta;
+      if (Storage.openFileForRead(TAG, metaPath, meta)) {
+        JsonDocument doc;
+        if (deserializeJson(doc, meta) == DeserializationError::Ok) {
+          metaTitle = doc["title"] | "";
+          metaAuthor = doc["author"] | "";
+          metaUuid = doc["calibre_uuid"] | "";
+        }
+      }
+    }
+    if (BookLibraryIndex::isValidCalibreUuid(metaUuid)) {
+      info.calibreUuid = std::move(metaUuid);
+    } else if (withCalibreUuid) {
+      info.calibreUuid = readCachedCalibreUuid(cachePath);
+    }
+
+    BceHeaderMeta bceMeta;
+    if (BceContainer::parseHeader(path, bceMeta)) {
+      info.title = !bceMeta.title.empty() ? bceMeta.title : metaTitle;
+      info.author = !bceMeta.author.empty() ? bceMeta.author : metaAuthor;
+      info.fromMetadataCache = !info.title.empty();
+      if (bceMeta.payloadType == BcePayloadType::PageBook) {
+        info.pageCount = bceMeta.chunkCount;
+        info.hasPageCount = true;
+        uint32_t page = 0;
+        if (hasLocation && parseXtcProgressPage(location, locationLen, page) && bceMeta.chunkCount > 0) {
+          const uint32_t clamped = std::min<uint32_t>(page + 1, bceMeta.chunkCount);
+          info.percent = static_cast<float>(clamped) / static_cast<float>(bceMeta.chunkCount);
+        }
+      }
+    } else if (!metaTitle.empty()) {
+      info.title = std::move(metaTitle);
+      info.author = std::move(metaAuthor);
+      info.fromMetadataCache = true;
+    }
   }
   // .txt/.md carry no embedded metadata, and their progress.bin holds a page
   // index whose page count depends on the current font/margin/viewport, none of
@@ -337,6 +382,7 @@ bool writeEntry(HalFile& out, bool& first, const std::string& relPath, const uin
   if (info.hasTimestamp) doc["timestamp"] = info.timestamp;
   // The key the app relinks a book by. Omitted when unknown.
   if (!info.calibreUuid.empty()) doc["calibre_uuid"] = info.calibreUuid;
+  if (info.hasPageCount) doc["pageCount"] = info.pageCount;
   // Did this book arrive from the phone, or was it copied onto the card?
   //
   // The phone writes a metadata sidecar (cover + title) beside every book it

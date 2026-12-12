@@ -26,6 +26,8 @@
 
 #include <cstring>
 
+#include "BceContainer.h"
+#include "BceKeyStore.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "DeviceSleep.h"
@@ -587,6 +589,7 @@ void enterDeepSleep(const bool fromTimeout) {
 
   halTiltSensor.deepSleep();
   display.deepSleep();
+  BceContainer::cleanupTempEpubs();
   Storage.prepareForDeepSleep();
   LOG_INF("SLP", "sleep: entering deep sleep");
 
@@ -731,6 +734,8 @@ void setup() {
   }
 
   HalSystem::checkPanic();
+  BceContainer::cleanupTempEpubs();
+  BCE_KEYS.loadExisting();
 
   APP_STATE.loadFromFile();
   const bool isSleepWake = wakeupReason == HalGPIO::WakeupReason::PowerButton;
@@ -957,6 +962,7 @@ void setup() {
   // image to flash and nothing should be arriving over the air while it does.
   if (!recoveryFirmwareMode) BLE_LINK.begin();
 #endif
+  if (!recoveryFirmwareMode) BCE_KEYS.load();
 
   if (sleepAfterUpdateBoot) {
     LOG_INF("MAIN", "Firmware installed at sleep; going back to sleep");

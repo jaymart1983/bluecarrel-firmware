@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cctype>
 
+#include "BceContainer.h"
 #include "activities/reader/ProgressFile.h"
 
 namespace {
@@ -50,7 +51,8 @@ const char* applyResultName(const ApplyResult result) {
 
 bool isSupportedBookName(const std::string& fileName) {
   return FsHelpers::hasEpubExtension(fileName) || FsHelpers::hasXtcExtension(fileName) ||
-         FsHelpers::hasTxtExtension(fileName) || FsHelpers::hasMarkdownExtension(fileName);
+         FsHelpers::hasBceExtension(fileName) || FsHelpers::hasTxtExtension(fileName) ||
+         FsHelpers::hasMarkdownExtension(fileName);
 }
 
 std::string cachePathForBook(const std::string& fullPath) {
@@ -58,6 +60,7 @@ std::string cachePathForBook(const std::string& fullPath) {
   // cheap enough to run per book while walking a whole shelf.
   if (FsHelpers::hasEpubExtension(fullPath)) return Epub(fullPath, CACHE_ROOT).getCachePath();
   if (FsHelpers::hasXtcExtension(fullPath)) return Xtc(fullPath, CACHE_ROOT).getCachePath();
+  if (FsHelpers::hasBceExtension(fullPath)) return BceContainer::cachePathFor(fullPath, CACHE_ROOT);
   if (FsHelpers::hasTxtExtension(fullPath) || FsHelpers::hasMarkdownExtension(fullPath)) {
     return Txt(fullPath, CACHE_ROOT).getCachePath();
   }
@@ -111,6 +114,7 @@ bool isValidLocationLength(const std::string& fileName, const size_t len) {
     // visible-text offset.
     return len == 4 || len == 6 || len == 10;
   }
+  if (FsHelpers::hasBceExtension(fileName)) return len == 4 || len == 6 || len == 10;
   if (FsHelpers::hasXtcExtension(fileName)) return len == 4;
   if (FsHelpers::hasTxtExtension(fileName) || FsHelpers::hasMarkdownExtension(fileName)) return len == 4;
   return false;

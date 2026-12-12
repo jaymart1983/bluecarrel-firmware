@@ -6,6 +6,8 @@
 
 #include <algorithm>
 
+#include "BceContainer.h"
+#include "BcePageBookReaderActivity.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "EpubReaderActivity.h"
@@ -24,7 +26,21 @@ std::unique_ptr<ReaderActivity> ReaderActivity::create(GfxRenderer& renderer, Ma
                                                        std::string path) {
   // ActivityManager requires heap ownership; each branch allocates exactly one screen-lifetime object.
   std::unique_ptr<ReaderActivity> activity;
-  if (FsHelpers::hasXtcExtension(path)) {
+  if (FsHelpers::hasBceExtension(path)) {
+    BceHeaderMeta meta;
+    if (!BceContainer::parseHeader(path, meta)) {
+      LOG_ERR("READER", "Failed to parse BCE1 header: %s", path.c_str());
+      return nullptr;
+    }
+    if (meta.payloadType == BcePayloadType::PageBook) {
+      activity = makeUniqueNoThrow<BcePageBookReaderActivity>(renderer, mappedInput, std::move(path));
+    } else if (meta.payloadType == BcePayloadType::Epub) {
+      activity = makeUniqueNoThrow<EpubReaderActivity>(renderer, mappedInput, std::move(path));
+    } else {
+      LOG_ERR("READER", "Unsupported BCE1 payload type %u: %s", static_cast<unsigned>(meta.payloadType), path.c_str());
+      return nullptr;
+    }
+  } else if (FsHelpers::hasXtcExtension(path)) {
     activity = makeUniqueNoThrow<XtcReaderActivity>(renderer, mappedInput, std::move(path));
   } else if (FsHelpers::hasTxtExtension(path) || FsHelpers::hasMarkdownExtension(path)) {
     activity = makeUniqueNoThrow<TxtReaderActivity>(renderer, mappedInput, std::move(path));

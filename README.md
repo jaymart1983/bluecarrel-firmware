@@ -1,28 +1,26 @@
 # Bluecarrel firmware
 
 E-reader firmware for the **Xteink X4 Pro**, built to pair with the
-[Bluecarrel](https://github.com/jaymart1983/bluecarrel-app) Android app. The phone keeps the reader's library,
-reading positions and firmware in sync with your own
-[Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated) server over Bluetooth.
+[Bluecarrel](https://github.com/jaymart1983/bluecarrel-app) Android app over Bluetooth LE.
 
 ```text
-Kindle (optional: shelfback) ──▶ Calibre-Web Automated (HTTPS) ──▶ Bluecarrel app (Android) ──▶ Xteink X4 Pro (this firmware)
+Simple (phone-only):  OPDS / Local EPUBs / Phone Cast ──▶ Bluecarrel app (Android) ──▶ Xteink X4 Pro (this firmware)
+Advanced (self-host): CWA / Shelfback / CarrelCast    ──▶ Bluecarrel app (Android) ──▶ Xteink X4 Pro (this firmware)
 ```
 
-- **Companion Android app:** [jaymart1983/bluecarrel-app](https://github.com/jaymart1983/bluecarrel-app) — connects to CWA over HTTPS and syncs books, reading positions and firmware over Bluetooth.
-- **Optional Kindle ingest:** [jaymart1983/shelfback](https://github.com/jaymart1983/shelfback) — automatically pulls your Kindle books into Calibre-Web Automated and prepares covers for e-ink readers.
+- **Companion Android app:** [jaymart1983/bluecarrel-app](https://github.com/jaymart1983/bluecarrel-app) — flashes stock readers over USB-C, pairs over encrypted BLE, syncs books and reading positions, casts pages from phone reading apps, and delivers signed firmware updates. *(Certified Readium LCP support coming soon.)*
+- **Optional self-hosted tools:** [Calibre-Web Automated](https://github.com/crocodilestick/Calibre-Web-Automated) (HTTPS OPDS + `kosync`), [shelfback](https://github.com/jaymart1983/shelfback) (library ingest & e-ink covers), and [CarrelCast](https://github.com/jaymart1983/carrelcast) (self-hosted remote display & encrypted `.bce` page-book server).
 
 It started as a fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) and keeps its EPUB
 engine and reading experience; see [Credits](#credits).
 
 ## Quick start
 
-1. **Install the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases)** (`v1.0.28+`) on your phone.
+1. **Install the [Bluecarrel Android app](https://github.com/jaymart1983/bluecarrel-app/releases)** (`v1.0.33+`) on your phone.
 2. **Flash this firmware** onto your X4 Pro — either **directly from your Android phone over a USB-C cable** (easiest, no computer needed) or from a computer with `esptool` (recommended if you want a 16 MB backup of stock firmware first). See [First install over USB](#first-install-over-usb) below.
-3. **Make sure your microSD card is formatted FAT32** and inserted in the reader (Bluecarrel stores synced EPUBs and its `.crosspoint/` cache on the card).
-4. **Configure Calibre-Web Automated** with HTTPS, OPDS, and KOReader Sync enabled — see the **[CWA Setup Guide](https://github.com/jaymart1983/bluecarrel-app/blob/main/docs/cwa-setup.md)**, then enter your server URL and login under **More → Calibre** in the app.
-5. **Pair over Bluetooth:** on the reader, tap **Power → Settings**. In the app, tap **More → Bluetooth → Pair** and type the 6-digit passkey shown on the reader.
-6. **Sync books:** browse your library in the app's **Store** tab and mark books **Offline** — they copy to the reader automatically, and reading progress syncs back to CWA (`kosync`).
+3. **Make sure your microSD card is formatted FAT32** and inserted in the reader (Bluecarrel stores synced EPUBs, encrypted `.bce` books, and its `.crosspoint/` cache on the card).
+4. **Pair over Bluetooth:** on the reader, tap **Power → Settings**. In the app, tap **More → Bluetooth → Pair** and type the 6-digit passkey shown on the reader.
+5. **Load books:** use the app's **Book Sources** (OPDS, Cloud Folders, Local EPUBs, or **Phone Cast**), or optionally connect a self-hosted CWA / CarrelCast server — books mirror to the reader over Bluetooth automatically.
 
 ## Download
 
@@ -40,11 +38,18 @@ pre-releases. Each release has:
 
 ## Features
 
-- **Bluetooth link to the app.** Pair once: open the reader's Settings page (Control Centre → Settings), start pairing
-  in the app, and type the passkey the reader shows. The phone reconnects on its own and shows up by its own name.
-- **Library from your server.** Books you keep offline in the app are copied to the reader; removing one removes it
-  from both. The reader's Store browses your Calibre library through the phone.
-- **Reading positions** sync to KOReader-compatible `kosync` through the app while you read.
+- **Bluetooth LE link (with fast L2CAP CoC).** Pair once: open the reader's Settings page (Control Centre → Settings),
+  start pairing in the app, and type the passkey the reader shows. The phone reconnects on its own and shows up by its
+  own name.
+- **EPUB & Page-Book reading (`.epub`, `.bce`).** Reads standard reflowable EPUBs as well as fixed-layout 1-bit
+  **Page-Books** (for comics, fixed layouts, and remote-cast page packs) with hardware-inverted Day/Night mode, side-key
+  and touch page turns, and full offline progress persistence.
+- **Universal device-bound encryption (`.bce`, BCE1).** Every reader generates its own NIST P-256 keypair inside
+  ESP32-S3 internal NVS (never stored on the microSD card) and advertises its public key over authenticated BLE. Both
+  Page-Books and EPUBs can be encrypted with hardware-accelerated AES-256-GCM directly to that specific reader.
+- **Library & Store sync.** Books marked offline in the app mirror to `/Books`; removing one removes it from both. The
+  reader's Store can also browse your server catalog through the phone over BLE.
+- **Reading positions** sync with the app (and optionally `kosync`) while you read.
 - **Firmware updates over Bluetooth.** The app sends a new signed build; the reader verifies it and offers
   **Update Now / Later / Cancel**. Later installs the next time the reader sleeps, or turn on automatic install.
 - **Touch page turns.** The screen is a 4x4 grid: the middle two cells on the left turn back, on the right turn
@@ -54,8 +59,8 @@ pre-releases. Each release has:
 - **No refresh flashes.** Nothing flashes the whole screen while you read. Use the Control Centre's Refresh tile, or
   hold its Home tile, when you want a clean screen.
 - **USB Drive (on demand).** Plugging in a USB cable charges normally and keeps the USB serial port available for
-  `esptool`. To mount the SD card as a USB drive, plug the cable in, tap Power to open the Control Centre, and tap
-  **USB Drive** (eject or press any button to return to the reader).
+  `esptool` and Android USB-C flashing. To mount the SD card as a USB drive, plug the cable in, tap Power to open the
+  Control Centre, and tap **USB Drive** (eject or press any button to return to the reader).
 
 The X4 Pro build is Bluetooth only: no Wi-Fi, web server, WebDAV, OPDS browser or HTTP updates are compiled in.
 
@@ -66,13 +71,17 @@ See the [User Guide](./USER_GUIDE.md) for everything else.
 - **Encrypted pairing.** Bluetooth uses LE Secure Connections with a passkey shown on the reader, and pairing is only
   possible while the reader's Settings page is open. After that, the app and the reader prove a shared secret to each
   other on every connection.
+- **Device-bound `.bce` book encryption.** Each reader's private decryption key lives strictly in ESP32-S3 internal NVS
+  (`bcekey`); pulling the microSD card yields ciphertext only, and decrypted EPUB temp buffers are wiped on reader exit,
+  deep sleep, and boot.
 - **Signed updates.** Firmware sent by the app or copied to `/firmware` installs only if it is signed with the project
   key and newer than the running version.
 - **Not protected:** anyone with USB access can flash any firmware with `esptool` (there is no secure boot), and the
   **SD Card Firmware Update** picker in Settings installs unsigned images you choose on the device.
-- The app only talks to the library server and update page over HTTPS.
+- The app only talks to library servers and update pages over HTTPS (or private Tailscale/LAN for self-hosted
+  CarrelCast).
 
-Design: [docs/security-v2.md](./docs/security-v2.md).
+Design: [docs/security-v2.md](./docs/security-v2.md) and [docs/ble-transfer-protocol.md](./docs/ble-transfer-protocol.md).
 
 ## First install over USB
 

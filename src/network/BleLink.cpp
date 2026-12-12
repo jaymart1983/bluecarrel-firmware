@@ -3,6 +3,7 @@
 #if FREEINK_CAP_BLE_TRANSFER
 
 #include <ArduinoJson.h>
+#include <BoardConfig.h>
 #include <Epub/LcpSupport.h>
 #include <HalClock.h>
 #include <HalGPIO.h>
@@ -1087,6 +1088,10 @@ struct BleLinkRuntime {
 
   // Best effort: a link with no channel still works, over GATT.
   void beginL2cap() {
+#if !defined(BOARD_HAS_PSRAM)
+    LOG_INF("BLE", "L2CAP channel disabled (no PSRAM); using GATT");
+    return;
+#else
     const size_t poolBytes = OS_MEMPOOL_BYTES(BLE_L2CAP_POOL_BLOCKS, BLE_L2CAP_POOL_BLOCK_BYTES);
     // Raw allocation rather than makeUniqueNoThrow: this has to come from PSRAM,
     // and the block is handed to NimBLE's mempool, which keeps it for the life of
@@ -1121,6 +1126,7 @@ struct BleLinkRuntime {
             static_cast<unsigned>(BleLink::L2CAP_PSM), static_cast<unsigned>(BleLink::L2CAP_SDU_BYTES),
             static_cast<unsigned>(MYNEWT_VAL(BLE_L2CAP_COC_MPS)), static_cast<unsigned>(BLE_L2CAP_POOL_BLOCKS),
             static_cast<unsigned>(BLE_L2CAP_POOL_BLOCK_BYTES));
+#endif
   }
 
   bool begin() {
@@ -3953,6 +3959,61 @@ void BleLink::startSettingsDownload(const size_t offset, const size_t chunkSize)
                     chunkSize);
 }
 
+namespace {
+
+const char* canonicalBoardId() {
+  switch (BoardConfig::ACTIVE.board) {
+    case BoardConfig::Board::XteinkX4Pro:
+      return "x4pro";
+    case BoardConfig::Board::XteinkX4Classic:
+      return "x4c";
+    case BoardConfig::Board::PaperMono:
+      return "papermono";
+    case BoardConfig::Board::Sticky:
+      return "sticky";
+    case BoardConfig::Board::M5PaperS3:
+      return "papers3";
+    case BoardConfig::Board::LilyGoT5S3:
+      return "lilygo";
+    case BoardConfig::Board::EegoA4:
+      return "eego_a4";
+    case BoardConfig::Board::MurphyM4:
+      return "murphy_m4";
+    case BoardConfig::Board::XteinkX3:
+    case BoardConfig::Board::XteinkX3Uc8279:
+      return "x3";
+    case BoardConfig::Board::XteinkX4:
+      return "x4";
+    case BoardConfig::Board::M5PaperV11:
+      return "m5paper";
+    case BoardConfig::Board::M5StackPaperColor:
+      return "m5";
+    case BoardConfig::Board::MurphyM3:
+      return "murphy";
+    case BoardConfig::Board::DeLink:
+      return "delink";
+    case BoardConfig::Board::OnePage:
+      return "onepage";
+  }
+  return BoardConfig::ACTIVE.name;
+}
+
+constexpr const char* canonicalMcuName() {
+#if FREEINK_MCU_S3
+  return "esp32s3";
+#elif FREEINK_MCU_C3
+  return "esp32c3";
+#elif FREEINK_MCU_C61
+  return "esp32c61";
+#elif FREEINK_MCU_ESP32
+  return "esp32";
+#else
+  return "unknown";
+#endif
+}
+
+}  // namespace
+
 void BleLink::startAboutDownload(const size_t offset, const size_t chunkSize) {
   // Which build is running, so the app can say whether the update page has a
   // newer one. X4_BUILD_STAMP is written by the build host (BuildStamp.h) and the
@@ -3966,6 +4027,12 @@ void BleLink::startAboutDownload(const size_t offset, const size_t chunkSize) {
     }
     JsonDocument doc;
     doc["firmware_version"] = X4_BUILD_STAMP;
+    doc["board"] = canonicalBoardId();
+    doc["mcu"] = canonicalMcuName();
+    const uint16_t panelW = BoardConfig::ACTIVE.displayWidth;
+    const uint16_t panelH = BoardConfig::ACTIVE.displayHeight;
+    doc["screen_width"] = std::min(panelW, panelH);
+    doc["screen_height"] = std::max(panelW, panelH);
     const esp_partition_t* running = esp_ota_get_running_partition();
     if (running) doc["running_partition"] = running->label;
     // Whether an image already waits on the card, and whether the reader means
@@ -4085,6 +4152,7 @@ void BleLink::startAboutDownload(const size_t offset, const size_t chunkSize) {
     features.add("lcp");
     features.add("bce_v1");
     features.add("pagebook");
+    features.add("multi_board");
     if (l2capServerUp()) features.add("l2cap_coc");
     // The duty cycle, so the app can tell "parked between sync windows" from
     // "the reader is gone" and say so rather than reporting an error. Read on

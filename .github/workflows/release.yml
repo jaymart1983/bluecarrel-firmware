@@ -1,20 +1,19 @@
-name: Release X4 Pro firmware
+name: Release Bluecarrel firmware
 
-# Releases are published from a clean checkout of the tag built on the maintainer's
-# build host and signed there (release-x4pro.sh), because a second cold build here
-# added ~11 minutes before the firmware could be tested.
+# Releases are built for all verified Bluecarrel BLE-only boards (ESP32-S3 and
+# ESP32-C3) in a parallel matrix, signed with FIRMWARE_SIGNING_KEY after build,
+# and published with a backward-compatible multi-board firmware.json:
 #
-# On a tag push this workflow is the INDEPENDENT CHECK of that release: it rebuilds
-# the same tag from a clean checkout and refuses if the image it produces does not
-# match the published firmware.json (same SHA-256, same stamp, features present).
+#   bluecarrel-<board>-<stamp>.bin       app image: Bluetooth updates, or USB at 0x10000
+#   bluecarrel-<board>-<stamp>.bin.sig   its signature (hex), for /firmware/firmware.bin.sig
+#   bluecarrel-<board>-<stamp>-full.bin  bootloader + partition table + app from 0x0
+#   firmware.json                        top-level x4pro fields + "boards" map
+#   SHA256SUMS                           SHA-256 digests for all .bin and .sig assets
 #
-# Run it manually (workflow_dispatch) with publish=true to build AND publish here
-# instead -- the fallback when the build host is unavailable.
-#
-#   bluecarrel-x4pro-<stamp>.bin       app image: Bluetooth updates, or USB at 0x10000
-#   bluecarrel-x4pro-<stamp>.bin.sig   its signature (hex), for /firmware/firmware.bin.sig
-#   bluecarrel-x4pro-<stamp>-full.bin  bootloader + partition table + app from 0x0
-#   firmware.json                      {version, file, size, sha256, signature}
+# On a tag push (publish=false), this workflow performs the independent
+# reproducibility check of the published x4pro image.
+# Run manually (workflow_dispatch) with publish=true to build, sign, and publish
+# the full multi-board release directly from GitHub Actions.
 #
 # A tag ending in -test (x4pro-<stamp>-test) is a pre-release. The app's default
 # update page (releases/latest) skips pre-releases.
@@ -29,7 +28,7 @@ on:
         description: 'Tag to build (x4pro-yyyyMMdd.HHmm[-test])'
         required: true
       publish:
-        description: 'Publish the release from here instead of only checking it'
+        description: 'Publish the multi-board release from here instead of only checking it'
         type: boolean
         default: false
 
@@ -37,21 +36,23 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      PIO_ENV: x4pro-gh_release
-      TAG: ${{ inputs.tag || github.ref_name }}
-      PUBLISH: ${{ inputs.publish || false }}
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      stamp: ${{ steps.meta.outputs.stamp }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      tag_exists: ${{ steps.meta.outputs.tag_exists }}
+      matrix: ${{ steps.meta.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag || github.ref_name }}
-          submodules: recursive
-
-      - name: Build stamp from tag
+      - name: Resolve tag, stamp, and board matrix
+        id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PUBLISH: ${{ inputs.publish || false }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           rest="${TAG#x4pro-}"
           prerelease=false
@@ -63,8 +64,59 @@ jobs:
             echo "Tag must be x4pro-yyyyMMdd.HHmm or x4pro-yyyyMMdd.HHmm-test, got $TAG" >&2
             exit 1
           fi
-          echo "X4_BUILD_STAMP=$rest" >> "$GITHUB_ENV"
-          echo "X4_PRERELEASE=$prerelease" >> "$GITHUB_ENV"
+
+          if git ls-remote --exit-code --tags "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}" >/dev/null 2>&1; then
+            checkout_ref="$TAG"
+            tag_exists=true
+          else
+            checkout_ref="${GITHUB_SHA}"
+            tag_exists=false
+          fi
+
+          if [ "$PUBLISH" = "true" ]; then
+            matrix='[
+              {"board":"x4pro","pio_env":"x4pro-gh_release","mcu":"esp32s3","board_tag":"x4pro"},
+              {"board":"x4c","pio_env":"x4c-bc_release","mcu":"esp32s3","board_tag":"x4c"},
+              {"board":"papermono","pio_env":"papermono-bc_release","mcu":"esp32s3","board_tag":"papermono"},
+              {"board":"sticky","pio_env":"sticky-bc_release","mcu":"esp32s3","board_tag":"sticky"},
+              {"board":"papers3","pio_env":"papers3-bc_release","mcu":"esp32s3","board_tag":"papers3"},
+              {"board":"lilygo","pio_env":"lilygo-bc_release","mcu":"esp32s3","board_tag":"lilygo"},
+              {"board":"eego_a4","pio_env":"eego_a4-bc_release","mcu":"esp32s3","board_tag":"eego_a4"},
+              {"board":"murphy_m4","pio_env":"murphy_m4-bc_release","mcu":"esp32s3","board_tag":"murphy_m4"},
+              {"board":"x4_x3","pio_env":"x4_x3-bc_release","mcu":"esp32c3","board_tag":"x4"}
+            ]'
+          else
+            matrix='[
+              {"board":"x4pro","pio_env":"x4pro-gh_release","mcu":"esp32s3","board_tag":"x4pro"}
+            ]'
+          fi
+          matrix_compact=$(printf '%s' "$matrix" | tr -d '\n' | sed 's/  */ /g')
+
+          {
+            echo "tag=$TAG"
+            echo "stamp=$rest"
+            echo "prerelease=$prerelease"
+            echo "publish=$PUBLISH"
+            echo "checkout_ref=$checkout_ref"
+            echo "tag_exists=$tag_exists"
+            echo "matrix=$matrix_compact"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      PIO_ENV: ${{ matrix.pio_env }}
+      X4_BUILD_STAMP: ${{ needs.prepare.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          submodules: recursive
 
       - uses: actions/setup-python@v6
         with:
@@ -90,40 +142,69 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.platformio
-          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-          restore-keys: pio-${{ runner.os }}-
+          key: pio-${{ runner.os }}-${{ matrix.mcu }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-${{ matrix.mcu }}-
+            pio-${{ runner.os }}-
 
-      - name: Build
+      - name: Build ${{ matrix.board }} (${{ matrix.pio_env }})
         run: pio run -e "$PIO_ENV" -j1
 
-      # A release must be the firmware that was tested: refuse an image missing the
-      # Bluetooth link (a release env once lost FREEINK_CAP_BLE_TRANSFER unnoticed).
-      - name: Check the image has the X4 Pro features
+      # Verify every release image carries the Bluecarrel BLE/BCE1 stack and its
+      # own board-identity tag so a release env can never silently drop features.
+      - name: Check image features and board tag
         run: |
           image=".pio/build/$PIO_ENV/firmware.bin"
           grep -q "\"$X4_BUILD_STAMP\"" src/network/BuildStamp.h
-          for marker in "X4AUTH2|host|" "X4FW1|" "Bluecarrel"; do
+          for marker in "X4AUTH2|host|" "X4FW1|" "Bluecarrel" "multi_board" "CROSSPOINT-BOARD-V1:${{ matrix.board_tag }};"; do
             if ! grep -aqF "$marker" "$image"; then
-              echo "::error::$image is missing '$marker'; the release env does not match env:x4pro"
+              echo "::error::$image is missing '$marker'"
               exit 1
             fi
           done
 
-      # The published release was built and signed elsewhere. This is what makes that
-      # safe: the same tag, rebuilt from a clean checkout here, must produce the same
-      # image bytes as the one being served to readers.
+      - name: Build merged USB flash image (-full.bin)
+        run: |
+          build=".pio/build/$PIO_ENV"
+          mkdir -p "out/${{ matrix.board }}"
+          cp "$build/firmware.bin" "out/${{ matrix.board }}/firmware.bin"
+          if [ -f "$build/firmware.map" ]; then
+            cp "$build/firmware.map" "out/${{ matrix.board }}/firmware.map"
+          fi
+          # merge_bin fills the gap over otadata (0xe000) with 0xFF, so the reader boots app0.
+          python -m esptool --chip "${{ matrix.mcu }}" merge_bin \
+            -o "out/${{ matrix.board }}/bluecarrel-${{ matrix.board }}-${X4_BUILD_STAMP}-full.bin" \
+            0x0 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0x10000 "$build/firmware.bin"
+          ls -lh "out/${{ matrix.board }}"
+
+      - name: Upload built board artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: board-${{ matrix.board }}
+          path: out/${{ matrix.board }}/*
+          retention-days: 7
+
+  # The published release was built and signed elsewhere. This is what makes that
+  # safe: the same tag, rebuilt from a clean checkout here, must produce the same
+  # image bytes as the one being served to readers.
+  verify-published:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish != 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      X4_BUILD_STAMP: ${{ needs.prepare.outputs.stamp }}
+    steps:
+      - name: Download rebuilt x4pro image
+        uses: actions/download-artifact@v4
+        with:
+          name: board-x4pro
+          path: rebuilt
+
       - name: Check the published release matches this build
-        if: env.PUBLISH != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The ESP app descriptor carries the compile time and a hash of the ELF
-          # (esp_app_desc_t: time at 0x70, date at 0x80, app_elf_sha256 at 0xB0).
-          # Two builds of the same commit minutes apart differ there and nowhere
-          # else, so the comparison blanks those fields. Everything else -- all
-          # code and data -- must match byte for byte.
-          # The release is created right after the tag is pushed, so allow for it landing late.
-          # Waiting is only for "not published yet"; any other download failure stops here.
           for attempt in $(seq 1 30); do
             if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p firmware.json \
@@ -133,19 +214,18 @@ jobs:
               break
             fi
             if [ "$attempt" = 30 ]; then
-              echo "::error::No release for $TAG after 5 minutes. Publish it (release-x4pro.sh), or re-run this workflow with publish=true."
+              echo "::error::No release for $TAG after 5 minutes. Publish it, or re-run this workflow with publish=true."
               exit 1
             fi
             sleep 10
           done
-          python - "$X4_BUILD_STAMP" ".pio/build/$PIO_ENV/firmware.bin" <<'EOF'
+          python3 - "$X4_BUILD_STAMP" "rebuilt/firmware.bin" <<'EOF'
           import hashlib, json, sys
           stamp, rebuilt_path = sys.argv[1], sys.argv[2]
           manifest = json.load(open('published-firmware.json'))
           published = open('published-firmware.bin', 'rb').read()
           rebuilt = open(rebuilt_path, 'rb').read()
 
-          # The manifest must describe the image that is actually being served.
           served = hashlib.sha256(published).hexdigest()
           if manifest['sha256'] != served:
               sys.exit(f"::error::firmware.json sha256 {manifest['sha256']} is not the published image ({served})")
@@ -173,20 +253,44 @@ jobs:
           print(f"The published image matches a clean rebuild of {stamp} (compile time and ELF hash aside).")
           EOF
 
-      # On a mismatch, keep this build so the two images can be compared byte for byte.
       - name: Keep the rebuilt image for comparison
-        if: failure() && env.PUBLISH != 'true'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rebuilt-${{ env.TAG }}
           path: |
-            .pio/build/${{ env.PIO_ENV }}/firmware.bin
-            .pio/build/${{ env.PIO_ENV }}/firmware.map
+            rebuilt/firmware.bin
+            rebuilt/firmware.map
           retention-days: 14
 
-      # Written after the build so no build script runs while the key is on disk.
+  package-and-publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      X4_BUILD_STAMP: ${{ needs.prepare.outputs.stamp }}
+      X4_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
+      TAG_EXISTS: ${{ needs.prepare.outputs.tag_exists }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Download all built board artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: board-*
+          path: artifacts
+
+      - name: Generate BuildStamp.h for packaging
+        run: python3 scripts/build_stamp.py
+
+      # Written after all build jobs finish so no build script ever runs with the key on disk.
       - name: Write signing key
-        if: env.PUBLISH == 'true'
         env:
           FIRMWARE_SIGNING_KEY: ${{ secrets.FIRMWARE_SIGNING_KEY }}
         run: |
@@ -199,36 +303,66 @@ jobs:
           printf '%s\n' "$FIRMWARE_SIGNING_KEY" > "$key"
           chmod 600 "$key"
 
-      - name: Package
-        if: env.PUBLISH == 'true'
+      - name: Sign and package multi-board release
         env:
           FIRMWARE_SIGNING_KEY_FILE: ${{ runner.temp }}/firmware-signing-key.pem
         run: |
-          build=".pio/build/$PIO_ENV"
-          scripts/make_firmware_json.sh dist "$build/firmware.bin"
-          test -s "dist/bluecarrel-x4pro-$X4_BUILD_STAMP.bin.sig"
-          grep -q '"signature":"' dist/firmware.json
-          # merge_bin fills the gap over otadata (0xe000) with 0xFF, so the reader boots app0.
-          python -m esptool --chip esp32s3 merge_bin -o "dist/bluecarrel-x4pro-$X4_BUILD_STAMP-full.bin" \
-            0x0 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0x10000 "$build/firmware.bin"
+          args=()
+          for board in x4pro x4c papermono sticky papers3 lilygo eego_a4 murphy_m4 x4_x3; do
+            bin="artifacts/board-${board}/firmware.bin"
+            full="artifacts/board-${board}/bluecarrel-${board}-${X4_BUILD_STAMP}-full.bin"
+            test -s "$bin"
+            test -s "$full"
+            args+=(--board "${board}:${bin}:${full}")
+          done
+          scripts/make_firmware_json.sh dist "${args[@]}"
+
+          # Validate every board signature, binary, and backward-compatible top-level x4pro fields.
+          python3 - "$X4_BUILD_STAMP" <<'EOF'
+          import hashlib, json, os, sys
+          stamp = sys.argv[1]
+          m = json.load(open("dist/firmware.json"))
+          assert m["version"] == stamp, m["version"]
+          assert m["file"] == f"bluecarrel-x4pro-{stamp}.bin", m["file"]
+          assert m.get("signature"), "missing top-level signature"
+          expected = ["x4pro", "x4c", "papermono", "sticky", "papers3", "lilygo", "eego_a4", "murphy_m4", "x4_x3"]
+          assert list(m["boards"].keys()) == expected, list(m["boards"].keys())
+          for bid in expected:
+              b = m["boards"][bid]
+              assert b.get("signature"), f"missing signature for {bid}"
+              sig_path = os.path.join("dist", b["file"] + ".sig")
+              assert os.path.getsize(sig_path) > 0, sig_path
+              bin_path = os.path.join("dist", b["file"])
+              full_path = os.path.join("dist", b["full_file"])
+              assert os.path.getsize(bin_path) == b["size"], bid
+              assert os.path.getsize(full_path) > b["size"], bid
+              digest = hashlib.sha256(open(bin_path, "rb").read()).hexdigest()
+              assert digest == b["sha256"], bid
+          assert m["sha256"] == m["boards"]["x4pro"]["sha256"]
+          assert m["signature"] == m["boards"]["x4pro"]["signature"]
+          print(f"Verified signed multi-board manifest for {len(expected)} boards.")
+          EOF
+
           (cd dist && sha256sum *.bin *.sig > SHA256SUMS)
-          ls -l dist
+          ls -lh dist
 
       - name: Remove signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/firmware-signing-key.pem"
 
       - name: Publish release
-        if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           flags=()
-          title="Bluecarrel firmware for X4 Pro $X4_BUILD_STAMP"
+          title="Bluecarrel firmware $X4_BUILD_STAMP"
           if [ "$X4_PRERELEASE" = "true" ]; then
             flags+=(--prerelease)
             title="$title (test)"
           fi
+          if [ "$TAG_EXISTS" != "true" ]; then
+            flags+=(--target "$CHECKOUT_REF")
+          fi
           gh release create "$TAG" dist/* "${flags[@]}" \
             --title "$title" \
-            --notes "Install over Bluetooth from the Bluecarrel app (https://github.com/jaymart1983/bluecarrel-app), or over USB: see the README (First install over USB). \`firmware.json\` can be served from your own update page."
+            --notes "Multi-board signed Bluecarrel firmware (Xteink X4 Pro, X4 Classic, X4/X3, M5Stack Paper Mono, PaperS3, Seeed Sticky, LilyGo T5 S3, EEGO Reader A4, Murphy M4). Install over Bluetooth from the Bluecarrel app (https://github.com/jaymart1983/bluecarrel-app), or flash \`*-full.bin\` over USB. \`firmware.json\` can be served from your own update page."

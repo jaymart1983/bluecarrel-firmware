@@ -17,6 +17,9 @@
 #if FREEINK_DEVICE_PAPERMONO
 #include <M5Pm1.h>
 #endif
+#if FREEINK_DEVICE_PAPERS3
+#include <BoardPaperS3.h>
+#endif
 
 HalPowerManager powerManager;  // Singleton instance
 
@@ -198,6 +201,11 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   if (freeink::m5pm1::requestShutdown()) {
     delay(1000);  // allow the PMIC firmware time to drop power
   }
+#endif
+#if FREEINK_DEVICE_PAPERS3
+  // PaperS3 has no ESP-readable power button; power-off pulses GPIO44 to
+  // release the PMS150G latch controller.
+  BoardPaperS3::powerOff();
 #endif
 
   // Waits for the power button to be physically released (so holding it doesn't

@@ -16,6 +16,9 @@
 #include <Logging.h>
 #include <SPI.h>
 #include <XteinkDetect.h>
+#if FREEINK_DEVICE_LILYGO
+#include <BoardT5S3.h>
+#endif
 #include <builtinFonts/all.h>
 #if FREEINK_CAP_NETWORK
 #include <WiFi.h>
@@ -698,6 +701,9 @@ void setup() {
   silentRebootMagic = 0;
   silentRebootTarget = 0;
 
+#if FREEINK_DEVICE_LILYGO
+  BoardT5S3::begin();
+#endif
   gpio.begin();
   powerManager.begin();
 
@@ -796,7 +802,8 @@ void setup() {
     case HalGPIO::WakeupReason::AfterUSBPower:
       // Most devices return to sleep after a USB-powered cold boot.
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
-#if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_X4CLASSIC || FREEINK_DEVICE_PAPERMONO || FREEINK_DEVICE_EEGO_A4
+#if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_X4CLASSIC || FREEINK_DEVICE_PAPERMONO || FREEINK_DEVICE_EEGO_A4 || \
+    FREEINK_DEVICE_PAPERS3 || FREEINK_DEVICE_LILYGO || FREEINK_DEVICE_MURPHY_M4
       // X4 Pro must stay awake so USB Serial/JTAG remains available after leaving
       // USB Drive and reconnecting the cable. Paper Mono has no armable GPIO wake
       // (its button is behind the PMIC). EEGO A4's post-flash reset reads as

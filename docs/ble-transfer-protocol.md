@@ -441,9 +441,10 @@ Support is advertised as `dark_mode` in the `features` list of the [`about`](#ab
 `{"op":"start_get","kind":"about"}` returns one small JSON object:
 
 ```json
-{"firmware_version":"20260913.1914","running_partition":"app1","update_staged":true,
- "install_at_sleep":true,"staged_version":"20260914.0800","download_chunk_max":490,"dark_mode":false,
- "device_name":"Bluecarrel","device_pubkey":"04…","l2cap":{"psm":128,"mtu":4096},
+{"firmware_version":"20260913.1914","board":"x4pro","mcu":"esp32s3","screen_width":480,"screen_height":800,
+ "running_partition":"app1","update_staged":true,"install_at_sleep":true,"staged_version":"20260914.0800",
+ "download_chunk_max":490,"dark_mode":false,"device_name":"Bluecarrel","device_pubkey":"04…",
+ "l2cap":{"psm":128,"mtu":4096},
  "link":{"interval_ms":7.5,"latency":0,"timeout_ms":4000,"tx_octets":251,"rx_octets":251,"dl_reported":true,"phy":"2M",
   "requested":{"min_ms":7.5,"max_ms":7.5,"result":"accepted"}},
  "last_upload":{"kind":"firmware","bytes":4677152,"ms":135800,"frames":9430,"min_msys_free":9,"min_acl_free":6,
@@ -456,12 +457,16 @@ Support is advertised as `dark_mode` in the `features` list of the [`about`](#ab
   "window_s":60,"panel_wait_ms":41000,"panel_waits":96},
  "duty":{"interval_ms":900000,"window_ms":25000,"syncs_at_sleep":true},
  "features":["book_position","download_window","dark_mode","book_uuid","book_download","pair_prompt",
-  "ble_duty_cycle","lcp","bce_v1","pagebook"]}
+  "ble_duty_cycle","lcp","bce_v1","pagebook","multi_board"]}
 ```
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `firmware_version` | string | Build stamp of the running firmware, `yyyyMMdd.HHmm` (UTC). Stamps sort in build order as strings. |
+| `board` | string | Canonical board identifier for matching multi-board firmware releases and device capabilities: `x4pro`, `x4c`, `papermono`, `sticky`, `papers3`, `lilygo`, `eego_a4`, `murphy_m4`, `x4`, or `x3` (runtime-detected on ESP32-C3 X4/X3 builds). Absent on older X4 Pro firmware. |
+| `mcu` | string | Target MCU family: `esp32s3` or `esp32c3`. Absent on older firmware. |
+| `screen_width` | integer | Portrait page width in pixels (`min(panelWidth, panelHeight)`, e.g. `480` on X4 Pro/X4C/X4/Sticky/Paper Mono/Murphy M4, `528` on X3, `540` on PaperS3/LilyGo T5 S3, `552` on EEGO A4). Used by companion apps when rendering BCE1 pagebooks. Absent on older firmware (assume `480`). |
+| `screen_height` | integer | Portrait page height in pixels (`max(panelWidth, panelHeight)`, e.g. `800`, `792`, `960`, `768`). Absent on older firmware (assume `800`). |
 | `running_partition` | string | OTA slot the reader booted from (`app0` or `app1`). After a Bluetooth update the reader may be running `app1`. |
 | `update_staged` | bool | `/firmware/firmware.bin` and its `.sha256` file are both on the card. |
 | `install_at_sleep` | bool | A staged image will be installed the next time the reader sleeps (the user chose Later, or auto-install is on). |
@@ -475,7 +480,7 @@ Support is advertised as `dark_mode` in the `features` list of the [`about`](#ab
 | `last_upload` | object | Measurements of the last `book`, `bmp` or `firmware` upload since boot. Absent before one. See [`last_upload`](#link-and-last_upload). |
 | `power` | object | Where the awake time went since this wake. See [`power`](#power). Absent on older firmware. |
 | `duty` | object | The [Bluetooth duty cycle](#bluetooth-duty-cycle): `interval_ms` between sync windows while a book is open (five minutes), `window_ms` that each window stays open, and `syncs_at_sleep` (the reader opens one more window as it is put down). Absent on older firmware, which keeps the radio up the whole time. |
-| `features` | array of strings | Protocol features beyond the upload and download kinds. `book_position`: a `book` upload accepts `position` (see [Opening position](#opening-position)). `download_window`: `start_get` accepts `window` and `get_ack` is cumulative (see [Download frames and acknowledgement](#download-frames-and-acknowledgement)). `dark_mode`: the `set_dark_mode` op is supported and `dark_mode` is reported here. `book_uuid`: `start_put` for `book` and `book_meta` accept `calibre_uuid`, and `library` reports it. `book_download`: the `book` download kind (see [`book` download](#book-download)). `pair_prompt`: a closed-window `pair` asks on the reader (see [Pair prompt](#pair-prompt)). `ble_duty_cycle`: the reader parks its radio between sync windows while a book is open, and reports the schedule in `duty` (see [Bluetooth duty cycle](#bluetooth-duty-cycle)). `lcp`: Readium LCP license handoff via `lcp_license`. `bce_v1`: device-bound BCE1 encrypted book containers (`.bce`, both EPUB and pagebook payloads) using `device_pubkey`. `pagebook`: 1-bit fixed-page BCE1 pagebook rendering. `l2cap_coc`: `start_put` and `start_get` accept `"transport":"l2cap"` and the `l2cap` object above says where (see [The L2CAP channel](#the-l2cap-channel)). Absent on older firmware. |
+| `features` | array of strings | Protocol features beyond the upload and download kinds. `book_position`: a `book` upload accepts `position` (see [Opening position](#opening-position)). `download_window`: `start_get` accepts `window` and `get_ack` is cumulative (see [Download frames and acknowledgement](#download-frames-and-acknowledgement)). `dark_mode`: the `set_dark_mode` op is supported and `dark_mode` is reported here. `book_uuid`: `start_put` for `book` and `book_meta` accept `calibre_uuid`, and `library` reports it. `book_download`: the `book` download kind (see [`book` download](#book-download)). `pair_prompt`: a closed-window `pair` asks on the reader (see [Pair prompt](#pair-prompt)). `ble_duty_cycle`: the reader parks its radio between sync windows while a book is open, and reports the schedule in `duty` (see [Bluetooth duty cycle](#bluetooth-duty-cycle)). `lcp`: Readium LCP license handoff via `lcp_license`. `bce_v1`: device-bound BCE1 encrypted book containers (`.bce`, both EPUB and pagebook payloads) using `device_pubkey`. `pagebook`: 1-bit fixed-page BCE1 pagebook rendering. `multi_board`: `about` reports `board`, `mcu`, `screen_width`, and `screen_height` for multi-board firmware updates and screen-matched pagebook rendering. `l2cap_coc`: `start_put` and `start_get` accept `"transport":"l2cap"` and the `l2cap` object above says where (see [The L2CAP channel](#the-l2cap-channel)). Absent on older firmware. |
 
 `about` is not listed in `download_kinds`.
 

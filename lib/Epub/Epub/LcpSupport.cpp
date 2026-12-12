@@ -38,11 +38,11 @@ void makeNvsKey(const std::string& basename, char outKey[14]) {
   mbedtls_sha256_finish(&ctx, digest);
   mbedtls_sha256_free(&ctx);
 
-  static constexpr char HEX[] = "0123456789abcdef";
+  static constexpr char HEX_DIGITS[] = "0123456789abcdef";
   outKey[0] = 'k';
   for (int i = 0; i < 6; ++i) {
-    outKey[1 + i * 2] = HEX[(digest[i] >> 4) & 0x0F];
-    outKey[2 + i * 2] = HEX[digest[i] & 0x0F];
+    outKey[1 + i * 2] = HEX_DIGITS[(digest[i] >> 4) & 0x0F];
+    outKey[2 + i * 2] = HEX_DIGITS[digest[i] & 0x0F];
   }
   outKey[13] = '\0';
 }

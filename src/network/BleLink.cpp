@@ -3,6 +3,7 @@
 #if FREEINK_CAP_BLE_TRANSFER
 
 #include <ArduinoJson.h>
+#include <Epub/LcpSupport.h>
 #include <HalClock.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
@@ -1670,6 +1671,7 @@ void BleLink::deleteBookNow(const std::string& name, const std::string& path) {
   if (!Storage.exists(path.c_str())) {
     // Already absent is the requested state, so this is a success: the app must
     // not have to distinguish "I deleted it" from "it was not there".
+    LcpKeyStore::removeLicense(name);
     LOG_INF("BLE", "delete_book: %s already absent", name.c_str());
     setState(State::SAVED);
     return;
@@ -1678,6 +1680,7 @@ void BleLink::deleteBookNow(const std::string& name, const std::string& path) {
     setError("could not delete the book");
     return;
   }
+  LcpKeyStore::removeLicense(name);
   clearBookCache(path);
   HomeShelfStore::markStale();
   noteLibraryChanged();
@@ -2425,6 +2428,37 @@ void BleLink::onControlWrite(const std::string& value) {
       return;
     }
     deleteBookNow(name, path);
+    return;
+  }
+
+  if (op == "lcp_license") {
+    const std::string name = doc["name"] | "";
+    if (!isSafeBleBookName(name)) {
+      setError("unsafe book filename");
+      return;
+    }
+    const std::string status = doc["status"] | "active";
+    if (status == "revoked" || status == "removed") {
+      LcpKeyStore::removeLicense(name);
+      LOG_INF("BLE", "lcp_license: revoked key for %s", name.c_str());
+      setState(State::SAVED);
+      return;
+    }
+    const char* keyHex = doc["content_key"] | "";
+    LcpLicenseRecord rec{};
+    if (!LcpKeyStore::parseHexKey(keyHex, rec.contentKey)) {
+      setError("invalid lcp content_key");
+      return;
+    }
+    rec.rightsStart = doc["rights_start"] | static_cast<uint64_t>(0);
+    rec.rightsEnd = doc["rights_end"] | static_cast<uint64_t>(0);
+    const char* licId = doc["license_id"] | "";
+    snprintf(rec.licenseId, sizeof(rec.licenseId), "%s", licId);
+    if (!LcpKeyStore::saveLicense(name, rec)) {
+      setError("could not store lcp license");
+      return;
+    }
+    setState(State::SAVED);
     return;
   }
 
@@ -4043,6 +4077,7 @@ void BleLink::startAboutDownload(const size_t offset, const size_t chunkSize) {
     features.add("book_download");
     features.add("pair_prompt");
     features.add("ble_duty_cycle");
+    features.add("lcp");
     if (l2capServerUp()) features.add("l2cap_coc");
     // The duty cycle, so the app can tell "parked between sync windows" from
     // "the reader is gone" and say so rather than reporting an error. Read on

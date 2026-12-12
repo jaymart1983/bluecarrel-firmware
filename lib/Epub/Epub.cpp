@@ -9,10 +9,13 @@
 #include <Utf8.h>
 #include <ZipFile.h>
 
+#include "Epub/LcpSupport.h"
 #include "Epub/parsers/ContainerParser.h"
 #include "Epub/parsers/ContentOpfParser.h"
 #include "Epub/parsers/TocNavParser.h"
 #include "Epub/parsers/TocNcxParser.h"
+
+Epub::~Epub() = default;
 
 bool Epub::findContentOpfFile(std::string* contentOpfFile) const {
   const auto containerPath = "META-INF/container.xml";
@@ -85,6 +88,18 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
           idFile.write(reinterpret_cast<const uint8_t*>(opfParser.calibreUuid.data()), opfParser.calibreUuid.size()) !=
               opfParser.calibreUuid.size()) {
         LOG_ERR("EBP", "Could not write %s", idPath.c_str());
+      }
+    }
+  }
+  const std::string& canonicalId = !opfParser.bookAsin.empty() ? opfParser.bookAsin : opfParser.bookIsbn;
+  if (!canonicalId.empty()) {
+    const std::string bookIdPath = cachePath + BOOK_ID_FILE;
+    if (writeSpineEntries || !Storage.exists(bookIdPath.c_str())) {
+      HalFile bookIdFile;
+      if (!Storage.openFileForWrite("EBP", bookIdPath, bookIdFile) ||
+          bookIdFile.write(reinterpret_cast<const uint8_t*>(canonicalId.data()), canonicalId.size()) !=
+              canonicalId.size()) {
+        LOG_ERR("EBP", "Could not write %s", bookIdPath.c_str());
       }
     }
   }
@@ -429,6 +444,21 @@ CssParser::ParseResult Epub::parseCssFiles(const CssParser::CacheStatus existing
 // load in the meta data for the epub file
 bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
   LOG_DBG("EBP", "Loading ePub: %s", filepath.c_str());
+
+  // Detect Readium LCP encryption once per open and verify an active license exists in NVS.
+  lcpManifest.reset();
+  {
+    auto manifest = makeUniqueNoThrow<LcpManifest>();
+    ZipFile probeZip(filepath);
+    if (manifest && manifest->loadFromZip(probeZip)) {
+      LcpLicenseRecord rec;
+      if (!LcpKeyStore::loadLicense(filepath, rec) || !LcpKeyStore::isLicenseActiveNow(rec)) {
+        LOG_ERR("EBP", "LCP-protected book has no active license: %s", filepath.c_str());
+        return false;
+      }
+      lcpManifest = std::move(manifest);
+    }
+  }
 
   // Initialize spine/TOC cache
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
@@ -865,6 +895,25 @@ uint8_t* Epub::readItemContentsToBytes(const std::string& itemHref, size_t* size
 
   const std::string path = FsHelpers::normalisePath(itemHref);
 
+  LcpEntryInfo lcpInfo;
+  if (lcpManifest && lcpManifest->isEncrypted(path, &lcpInfo)) {
+    LcpLicenseRecord rec;
+    if (!LcpKeyStore::loadLicense(filepath, rec) || !LcpKeyStore::isLicenseActiveNow(rec)) {
+      LOG_ERR("EBP", "LCP license missing/expired for %s", path.c_str());
+      return nullptr;
+    }
+    size_t cipherSize = 0;
+    uint8_t* cipher = ZipFile(filepath).readFileToMemory(path.c_str(), &cipherSize, false);
+    if (!cipher) {
+      LOG_DBG("EBP", "Failed to read encrypted item %s", path.c_str());
+      return nullptr;
+    }
+    uint8_t* plain = LcpKeyStore::decryptToMemory(rec.contentKey, cipher, cipherSize, lcpInfo.deflateCompressed, size,
+                                                  trailingNullByte);
+    free(cipher);
+    return plain;
+  }
+
   const auto content = ZipFile(filepath).readFileToMemory(path.c_str(), size, trailingNullByte);
   if (!content) {
     LOG_DBG("EBP", "Failed to read item %s", path.c_str());
@@ -882,6 +931,26 @@ bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, con
   }
 
   const std::string path = FsHelpers::normalisePath(itemHref);
+
+  LcpEntryInfo lcpInfo;
+  if (lcpManifest && lcpManifest->isEncrypted(path, &lcpInfo)) {
+    LcpLicenseRecord rec;
+    if (!LcpKeyStore::loadLicense(filepath, rec) || !LcpKeyStore::isLicenseActiveNow(rec)) {
+      LOG_ERR("EBP", "LCP license missing/expired for %s", path.c_str());
+      return false;
+    }
+    size_t cipherSize = 0;
+    uint8_t* cipher = ZipFile(filepath).readFileToMemory(path.c_str(), &cipherSize, false);
+    if (!cipher) {
+      LOG_DBG("EBP", "Failed to read encrypted item %s", path.c_str());
+      return false;
+    }
+    const bool ok = LcpKeyStore::decryptToStream(rec.contentKey, cipher, cipherSize, lcpInfo.deflateCompressed, out,
+                                                 chunkSize, allowEarlyStop);
+    free(cipher);
+    return ok;
+  }
+
   return ZipFile(filepath).readFileToStream(path.c_str(), out, chunkSize, allowEarlyStop);
 }
 
@@ -903,6 +972,11 @@ bool Epub::extractItemToFile(const std::string& itemHref, const std::string& des
 
 bool Epub::getItemSize(const std::string& itemHref, size_t* size) const {
   const std::string path = FsHelpers::normalisePath(itemHref);
+  LcpEntryInfo lcpInfo;
+  if (lcpManifest && lcpManifest->isEncrypted(path, &lcpInfo) && lcpInfo.originalLength > 0) {
+    if (size) *size = lcpInfo.originalLength;
+    return true;
+  }
   return ZipFile(filepath).getInflatedFileSize(path.c_str(), size);
 }
 

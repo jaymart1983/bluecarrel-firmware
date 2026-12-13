@@ -164,7 +164,7 @@ void ActivityManager::loop() {
     if (mappedInput.hasTouch() &&
         (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
          currentActivity->name == "Settings" || currentActivity->name == "BlePairing" ||
-         currentActivity->name == "NetworkModeSelection" || currentActivity->name == "EpubReader" ||
+         currentActivity->name == "NetworkModeSelection" || currentActivity->isReaderActivity() ||
          currentActivity->name == "FirmwareReady")) {
       int tx = 0;
       int ty = 0;
@@ -175,7 +175,7 @@ void ActivityManager::loop() {
         // on the page turns pages (ReaderUtils::detectTouchPageTurn), so a
         // strip only as tall as the status bar would be a sliver inside a
         // page-turn zone.
-        controlCenterTap = currentActivity->name == "EpubReader"
+        controlCenterTap = currentActivity->isReaderActivity()
                                ? ReaderUtils::isReaderGridCentreCell(renderer, tx, ty, /*bottomRow=*/false)
                                // Elsewhere: the band's own height rather than a hard-coded 44, so the
                                // target is exactly the strip the user can see, and the left and right

@@ -28,6 +28,7 @@ class BcePageBookReaderActivity final : public ReaderActivity {
   std::string getBookThumbBmpPath() const override;
   void renderBook() override;
   void applyInitialOrientation() override;
+  bool handleFormatInput() override;
 
  public:
   explicit BcePageBookReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookPath)

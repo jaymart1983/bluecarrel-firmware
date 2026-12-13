@@ -15,6 +15,7 @@
 #include "CrossPointSettings.h"
 #include "ProgressFile.h"
 #include "ReaderUtils.h"
+#include "activities/util/FrontlightPanelActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -98,6 +99,25 @@ std::string BcePageBookReaderActivity::getBookThumbBmpPath() const {
 }
 
 void BcePageBookReaderActivity::applyInitialOrientation() { ReaderUtils::applyUiOrientation(renderer); }
+
+bool BcePageBookReaderActivity::handleFormatInput() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+      ReaderUtils::isTouchMenuGesture(renderer, mappedInput)) {
+    auto panel = makeUniqueNoThrow<FrontlightPanelActivity>(renderer, mappedInput);
+    if (!panel) {
+      LOG_ERR(TAG, "OOM: FrontlightPanelActivity");
+      return true;
+    }
+    activityManager.pushActivity(std::move(panel));
+    return true;
+  }
+
+  if (SETTINGS.touchReaderControls != CrossPointSettings::TOUCH_READER_SWIPE && mappedInput.wasBackGesture()) {
+    onGoHome();
+    return true;
+  }
+  return false;
+}
 
 void BcePageBookReaderActivity::renderBook() {
   if (!container || !pageBuffer) {
